@@ -1,0 +1,51 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": [
+    "src/**/*.ts"
+  ],
+  "exclude": [
+    "src/**/*.test.ts"
+  ],
+  "references": [
+    {
+      "path": "../uhal"
+    },
+    {
+      "path": "../security"
+    },
+    {
+      "path": "../scope"
+    },
+    {
+      "path": "../storage"
+    },
+    {
+      "path": "../sdk-ts"
+    },
+    {
+      "path": "../daemon"
+    },
+    {
+      "path": "../projector"
+    },
+    {
+      "path": "../proxy-llm"
+    },
+    {
+      "path": "../proxy-mcp"
+    },
+    {
+      "path": "../adapter-pi"
+    },
+    {
+      "path": "../adapter-claude"
+    },
+    {
+      "path": "../adapter-codex"
+    }
+  ]
+}

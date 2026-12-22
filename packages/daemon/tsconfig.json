@@ -1,0 +1,48 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": [
+    "src/**/*.ts"
+  ],
+  "exclude": [
+    "src/**/*.test.ts"
+  ],
+  "references": [
+    {
+      "path": "../uhal"
+    },
+    {
+      "path": "../security"
+    },
+    {
+      "path": "../scope"
+    },
+    {
+      "path": "../storage"
+    },
+    {
+      "path": "../core"
+    },
+    {
+      "path": "../reflector"
+    },
+    {
+      "path": "../projector"
+    },
+    {
+      "path": "../cloud-router"
+    },
+    {
+      "path": "../verifiers"
+    },
+    {
+      "path": "../adapter-claude"
+    },
+    {
+      "path": "../adapter-codex"
+    }
+  ]
+}

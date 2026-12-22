@@ -1,0 +1,47 @@
+{
+  "name": "rsion-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@11.21.0",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean",
+    "typecheck": "tsc -b --force",
+    "test": "tsc -b && vitest run",
+    "test:unit": "tsc -b && vitest run packages",
+    "test:e2e": "tsc -b && vitest run tests/e2e-cross-agent",
+    "test:bench": "tsc -b && vitest run tests/benchmarks",
+    "test:live": "tsc -b && vitest run tests/e2e-cross-agent/live-cloud.test.ts"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "@rsion/adapter-claude": "workspace:*",
+    "@rsion/adapter-codex": "workspace:*",
+    "@rsion/adapter-pi": "workspace:*",
+    "@rsion/cli": "workspace:*",
+    "@rsion/cloud-router": "workspace:*",
+    "@rsion/core": "workspace:*",
+    "@rsion/daemon": "workspace:*",
+    "@rsion/projector": "workspace:*",
+    "@rsion/proxy-llm": "workspace:*",
+    "@rsion/proxy-mcp": "workspace:*",
+    "@rsion/reflector": "workspace:*",
+    "@rsion/scope": "workspace:*",
+    "@rsion/sdk-ts": "workspace:*",
+    "@rsion/security": "workspace:*",
+    "@rsion/storage": "workspace:*",
+    "@rsion/uhal": "workspace:*",
+    "@rsion/verifiers": "workspace:*",
+    "@types/node": "^24.0.0",
+    "smol-toml": "^1.9.0",
+    "typescript": "^5.9.0",
+    "vitest": "^5.1.0",
+    "yaml": "^2.9.0",
+    "zod": "^4.0.0"
+  }
+}

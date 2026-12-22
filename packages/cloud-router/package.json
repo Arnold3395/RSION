@@ -1,0 +1,27 @@
+{
+  "name": "@rsion/cloud-router",
+  "version": "0.1.0",
+  "description": "RSION pure Cloud LLM API tiered router (OpenAI/Anthropic/Gemini/Mock) with strict wire schemas and USD circuit breaker",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run src"
+  },
+  "dependencies": {
+    "@rsion/uhal": "workspace:*",
+    "zod": "^4.0.0"
+  }
+}

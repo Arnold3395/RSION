@@ -1,0 +1,32 @@
+{
+  "name": "@rsion/sdk-ts",
+  "version": "0.1.0",
+  "description": "RSION lightweight HTTP/IPC client, Type 4 TypeScript Agent middleware, and L3 stub daemon test helper",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run src"
+  },
+  "dependencies": {
+    "@rsion/uhal": "workspace:*",
+    "@rsion/security": "workspace:*",
+    "@rsion/scope": "workspace:*"
+  }
+}

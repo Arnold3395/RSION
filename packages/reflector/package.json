@@ -1,0 +1,32 @@
+{
+  "name": "@rsion/reflector",
+  "version": "0.1.0",
+  "description": "RSION async sleep consolidation pipeline (friction scorer, decoupler, distillers, 5 PRD admission gates, drift, RoVeRSI, PinPatch, Meta-RSI)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run src"
+  },
+  "dependencies": {
+    "@rsion/uhal": "workspace:*",
+    "@rsion/security": "workspace:*",
+    "@rsion/storage": "workspace:*",
+    "@rsion/scope": "workspace:*",
+    "@rsion/verifiers": "workspace:*",
+    "@rsion/cloud-router": "workspace:*",
+    "zod": "^4.0.0"
+  }
+}

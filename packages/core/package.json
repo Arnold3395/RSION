@@ -1,0 +1,29 @@
+{
+  "name": "@rsion/core",
+  "version": "0.1.0",
+  "description": "RSION Fast Path engine (<45ms fail-open, L0 session lock, per-session L1 de-dup, FTS5 ranking, Knapsack, declarative ObservationFilter)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run src"
+  },
+  "dependencies": {
+    "@rsion/uhal": "workspace:*",
+    "@rsion/security": "workspace:*",
+    "@rsion/storage": "workspace:*",
+    "@rsion/scope": "workspace:*"
+  }
+}

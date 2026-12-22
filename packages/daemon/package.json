@@ -1,0 +1,41 @@
+{
+  "name": "@rsion/daemon",
+  "version": "0.1.0",
+  "description": "RSION local daemon rsiond (loopback HTTP API, worker_threads consolidation, async write buffer, OTLP receiver)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "rsiond": "./dist/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run src"
+  },
+  "dependencies": {
+    "@rsion/uhal": "workspace:*",
+    "@rsion/security": "workspace:*",
+    "@rsion/scope": "workspace:*",
+    "@rsion/storage": "workspace:*",
+    "@rsion/core": "workspace:*",
+    "@rsion/reflector": "workspace:*",
+    "@rsion/projector": "workspace:*",
+    "@rsion/cloud-router": "workspace:*",
+    "@rsion/verifiers": "workspace:*",
+    "@rsion/adapter-claude": "workspace:*",
+    "@rsion/adapter-codex": "workspace:*",
+    "yaml": "^2.9.0",
+    "zod": "^4.0.0"
+  }
+}

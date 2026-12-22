@@ -1,0 +1,42 @@
+{
+  "name": "@rsion/cli",
+  "version": "0.1.0",
+  "description": "RSION CLI (`rsion` & zero-dep `rsion-hook` fast shim)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "rsion": "./dist/bin.js",
+    "rsion-hook": "./dist/hook-fast.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run src"
+  },
+  "dependencies": {
+    "@rsion/uhal": "workspace:*",
+    "@rsion/security": "workspace:*",
+    "@rsion/scope": "workspace:*",
+    "@rsion/storage": "workspace:*",
+    "@rsion/sdk-ts": "workspace:*",
+    "@rsion/daemon": "workspace:*",
+    "@rsion/projector": "workspace:*",
+    "@rsion/proxy-llm": "workspace:*",
+    "@rsion/proxy-mcp": "workspace:*",
+    "@rsion/adapter-pi": "workspace:*",
+    "@rsion/adapter-claude": "workspace:*",
+    "@rsion/adapter-codex": "workspace:*",
+    "yaml": "^2.9.0"
+  }
+}

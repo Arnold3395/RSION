@@ -1,0 +1,22 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/uhal" },
+    { "path": "packages/security" },
+    { "path": "packages/scope" },
+    { "path": "packages/cloud-router" },
+    { "path": "packages/storage" },
+    { "path": "packages/verifiers" },
+    { "path": "packages/sdk-ts" },
+    { "path": "packages/projector" },
+    { "path": "packages/core" },
+    { "path": "packages/reflector" },
+    { "path": "packages/adapter-pi" },
+    { "path": "packages/adapter-claude" },
+    { "path": "packages/adapter-codex" },
+    { "path": "packages/proxy-llm" },
+    { "path": "packages/proxy-mcp" },
+    { "path": "packages/daemon" },
+    { "path": "packages/cli" }
+  ]
+}

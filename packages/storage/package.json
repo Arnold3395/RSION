@@ -1,0 +1,29 @@
+{
+  "name": "@rsion/storage",
+  "version": "0.1.0",
+  "description": "RSION node:sqlite WAL + dual FTS5 (porter + CJK trigram) storage engine, migrations, and ~/.rsion/ atomic mirror",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run src"
+  },
+  "dependencies": {
+    "@rsion/uhal": "workspace:*",
+    "@rsion/security": "workspace:*",
+    "yaml": "^2.9.0",
+    "zod": "^4.0.0"
+  }
+}

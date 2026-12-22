@@ -1,0 +1,28 @@
+{
+  "name": "@rsion/verifiers",
+  "version": "0.1.0",
+  "description": "RSION pluggable external verifiers across all 5 agent domains (CLI/Git, MCP/API/SQL, Browser/GUI, User Steering/Rubric)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run src"
+  },
+  "dependencies": {
+    "@rsion/uhal": "workspace:*",
+    "@rsion/cloud-router": "workspace:*",
+    "zod": "^4.0.0"
+  }
+}

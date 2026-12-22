@@ -1,0 +1,28 @@
+{
+  "name": "@rsion/projector",
+  "version": "0.1.0",
+  "description": "RSION L2 safe workspace projector (.agents/skills/rsion-*, .claude/skills/rsion-*, AGENTS.md fence, worktree commondir/info/exclude)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run src"
+  },
+  "dependencies": {
+    "@rsion/uhal": "workspace:*",
+    "@rsion/storage": "workspace:*",
+    "yaml": "^2.9.0"
+  }
+}
