@@ -184,8 +184,8 @@ export function computeErrorSignature(rawError: string, category: ActionCategory
     .replace(/0x[0-9a-f]{4,}/gi, "<HEX>")
     .replace(/[A-Za-z]:\\[^\s:'"]+/g, "<PATH>")
     .replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, "<PATH>")
-    .replace(/:\d+(?::\d+)?\b/g, ":<LINE>")
     .replace(/\b(?:127\.0\.0\.1|localhost):\d+\b/gi, "localhost:<PORT>")
+    .replace(/:\d+(?::\d+)?\b/g, ":<LINE>")
     .replace(/\b\d{4,}\b/g, "<NUM>")
     .replace(/\s+/g, " ")
     .trim();

@@ -393,6 +393,10 @@ describe("@rsion/uhal", () => {
     );
     expect(sig1).toBe(sig2);
 
+    const sigLocalhost = computeErrorSignature("connect ECONNREFUSED localhost:19421", "http_api");
+    const sigLoopback = computeErrorSignature("connect ECONNREFUSED 127.0.0.1:54321", "http_api");
+    expect(sigLocalhost).toBe(sigLoopback);
+
     expect(canonicalJson({ b: 1, a: { d: 2, c: 3 } })).toBe('{"a":{"c":3,"d":2},"b":1}');
 
     const fp1 = computeProxyMessageFingerprint("openai", "user", 0, { b: 2, a: 1 });
