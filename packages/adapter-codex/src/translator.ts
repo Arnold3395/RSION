@@ -261,6 +261,7 @@ export async function handleCodexHookEvent(
               : JSON.stringify(payload["tool_response"] ?? payload["output"] ?? ""));
         const safeOutput = redactText(rawOutput, { workspaceRoot: cwd });
 
+        const status = isError ? "error" : "ok";
         const res = await backend.postAction({
           sessionId,
           turnId: generateId("turn"),
@@ -268,13 +269,15 @@ export async function handleCodexHookEvent(
           actionCategory: classifyToolCategory(toolName),
           hostToolName: toolName,
           params: toolInput,
-          status: isError ? "error" : "ok",
+          status,
           ...(exitCode !== undefined ? { exitCode } : {}),
           outputText: safeOutput,
           scopeInput,
           hostId: "codex-cli"
         });
 
+        // L3 hooks cannot rewrite tool outputs; return `{}` fast on clean PostToolUse unless a rescue applies
+        if (status === "ok" && !res.rescue) return {};
         if (!res.rescue) return {};
         return enforceNoAutoApproval({
           hookSpecificOutput: {

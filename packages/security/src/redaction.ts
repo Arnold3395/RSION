@@ -140,6 +140,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?$/;
 const URL_NO_CREDS_RE = /^https?:\/\/[^\s@"'`<>]+$/i;
 const HASH_PREFIX_RE = /^(?:sha256|sha512|sha384|sha1|md5):[A-Za-z0-9+/=_-]{8,}$/i;
+const TOOL_CALL_ID_RE = /^(?:toolu|call|fc|tool|req|msg|chatcmpl|resp|rs)[_-][A-Za-z0-9_-]{12,64}$/;
 const COMMON_PATH_EXT_RE =
   /\.(?:ts|tsx|js|jsx|mjs|cjs|json|yaml|yml|md|txt|py|go|rs|toml|lock|html|css|scss|less|sql|sh|ps1|bat|cmd|xml|svg|png|jpg|jpeg|gif|webp|wasm|map|log|csv|ini|cfg|conf|java|kt|c|cpp|h|hpp|cs|rb|php|vue|svelte|astro|prisma|graphql|proto)$/i;
 const FILE_PATH_PREFIX_RE = /^(?:[A-Za-z]:[\\/]|\.\.?[\\/]|\/(?:usr|var|etc|home|opt|tmp|Users|Applications|Library|mnt|srv)\/)/;
@@ -204,6 +205,7 @@ function isEntropyAllowlistedSpan(span: string): boolean {
   if (UUID_RE.test(span)) return true;
   if (ISO_TS_RE.test(span)) return true;
   if (HASH_PREFIX_RE.test(span)) return true;
+  if (TOOL_CALL_ID_RE.test(span)) return true;
   if (URL_NO_CREDS_RE.test(span)) return true;
   if ((span.includes("/") || span.includes("\\")) && COMMON_PATH_EXT_RE.test(span)) {
     return true;
@@ -508,6 +510,18 @@ const CONTENT_PARAM_KEYS = new Set([
   "body",
   "data"
 ]);
+const STRUCTURAL_ID_KEYS = new Set([
+  "actionId",
+  "eventId",
+  "sessionId",
+  "episodeId",
+  "turnId",
+  "interventionId",
+  "assetId",
+  "toolCallId",
+  "tool_use_id",
+  "projectId"
+]);
 
 /**
  * Recursively redacts all strings inside an arbitrary JSON-like object/array.
@@ -563,6 +577,9 @@ export function redactObject<T>(value: T, options?: RedactionOptions): T {
           return allocatePlaceholder(state, "inline_secret", "SECRET", node);
         }
         return node;
+      }
+      if (parentKey && STRUCTURAL_ID_KEYS.has(parentKey)) {
+        return redactTextWithState(node, state, { ...options, enableEntropyScan: false });
       }
       return redactTextWithState(node, state, options);
     }

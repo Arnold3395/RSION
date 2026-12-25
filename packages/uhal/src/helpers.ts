@@ -251,8 +251,8 @@ export function extractSearchableText(asset: {
         c.name,
         c.description,
         ...c.whenToUse,
-        ...c.steps.flatMap((s) => [s.title, s.instruction, ...s.matchHints]),
-        ...c.antiPatterns
+        ...c.preconditions,
+        ...c.steps.map((s) => s.title)
       ];
       return { title: c.name, summary: c.description, searchableText: parts.join(" ") };
     }

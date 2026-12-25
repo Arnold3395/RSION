@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { sha256Hex, type ProjectScope } from "@rsion/uhal";
+import { sha256Hex, type DualLayerAsset, type ProjectScope } from "@rsion/uhal";
 import type { DbDsnOrMetaInput } from "./db.js";
 import { normalizePathString } from "./paths.js";
 import { resolveWebOriginScope } from "./web.js";
@@ -421,4 +421,31 @@ export function hasAnchorDrift(
   options?: DriftCompareOptions
 ): boolean {
   return compareDriftAnchors(baseline, current, options).hasDrift;
+}
+
+/**
+ * Determines whether an asset depends directly on manifest/build/script anchors
+ * (`commands` playbooks, scripted skills, or `block_recommended` genes)
+ * vs portable architectural/domain insights and advisory genes that should survive
+ * ordinary multi-commit repo history and rely on RoVeRSI outcome feedback.
+ */
+export function isManifestDriftSensitiveAsset(
+  asset: Pick<DualLayerAsset, "status" | "portableCore">
+): boolean {
+  const core = asset.portableCore;
+  if (core.kind === "playbook_delta") {
+    if (core.entryKind === "user_preference") return false;
+    return core.section === "commands";
+  }
+  if (core.kind === "procedural_skill") {
+    return (
+      asset.status === "proven" ||
+      asset.status === "scripted_tool" ||
+      Boolean(core.scriptedToolSpec)
+    );
+  }
+  if (core.kind === "strategy_gene") {
+    return core.actionPolicy.mode === "block_recommended";
+  }
+  return false;
 }

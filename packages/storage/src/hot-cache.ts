@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { assertPolicyKeyAllowed, compileSafeRegex } from "@rsion/security";
 import type {
   ActionCategory,
@@ -6,8 +6,8 @@ import type {
   PolicyKey,
   RuntimePluginCore
 } from "@rsion/uhal";
-import { plainRows } from "./db.js";
-import { hydrateAssetRow } from "./fts.js";
+import { plainRow, plainRows } from "./db.js";
+import { hydrateAssetRow, type RawAssetJoinRow } from "./fts.js";
 
 export interface CompiledPreActionGuard {
   readonly asset: DualLayerAsset;
@@ -26,8 +26,10 @@ export interface CompiledObservationFilter {
 
 export interface ProjectHotIndex {
   readonly projectId: string;
+  readonly revision: number;
   readonly builtAt: number;
   readonly errorSigIndex: ReadonlyMap<string, DualLayerAsset[]>;
+  readonly errorCodeIndex: ReadonlyMap<string, DualLayerAsset[]>;
   readonly preActionGuards: readonly CompiledPreActionGuard[];
   readonly observationFilters: readonly CompiledObservationFilter[];
   readonly scriptedTools: readonly DualLayerAsset[];
@@ -35,9 +37,58 @@ export interface ProjectHotIndex {
   readonly activeSkills: readonly DualLayerAsset[];
 }
 
-function tryCompileSafe(pattern: string): RegExp | undefined {
+const BRACKET_CODE_RE = /\[([A-Z][A-Z0-9_]{3,48})\]/g;
+const ERR_PREFIX_CODE_RE = /\b(ERR_[A-Z0-9_]{2,48})\b/g;
+const TS_CODE_RE = /\b(TS\d{4,5})\b/g;
+const POSIX_CODE_RE =
+  /\b(E(?:NOENT|ACCES|PERM|CONNREFUSED|TIMEDOUT|EXIST|NOTDIR|ISDIR|ADDRINUSE|PIPE|BUSY|ROFS))\b/g;
+const MULTI_SEG_CODE_RE = /\b([A-Z]{2,10}_[A-Z0-9]{2,20}_[A-Z0-9_]{2,32})\b/g;
+const SUFFIX_CODE_RE =
+  /\b([A-Z]{2,10}_[A-Z0-9_]*(?:ERROR|FAIL|FAILED|REQUIRED|MISMATCH|INVALID|DENIED|TIMEOUT|EXPIRED|MISSING|CONFLICT|CORRUPT|NOT_FOUND|REJECTED|LOCKED|BUSY|BROKEN|BLOCKED|VIOLATION|UNAVAILABLE))\b/g;
+
+const IGNORED_BRACKET_TAGS = new Set([
+  "INFO",
+  "WARN",
+  "DEBUG",
+  "TRACE",
+  "ERROR",
+  "PREFERENCES",
+  "GENE",
+  "SKILL",
+  "OBJECT",
+  "IGNORED_BY_RSIONIGNORE"
+]);
+
+/** Extracts structured error code identifiers (`ENV_BOOTSTRAP_REQUIRED`, `DIAG_CHECKSUM_MISMATCH`, `ERR_*`, `TS\d{4}`, etc.). */
+export function extractStructuredErrorCodes(text: string): string[] {
+  if (!text) return [];
+  const found = new Set<string>();
+
+  for (const re of [ERR_PREFIX_CODE_RE, TS_CODE_RE, POSIX_CODE_RE, MULTI_SEG_CODE_RE, SUFFIX_CODE_RE]) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      if (m[1]) found.add(m[1]);
+      if (found.size >= 16) return [...found];
+    }
+  }
+
+  BRACKET_CODE_RE.lastIndex = 0;
+  let bm: RegExpExecArray | null;
+  while ((bm = BRACKET_CODE_RE.exec(text)) !== null) {
+    const tag = bm[1];
+    if (tag && !IGNORED_BRACKET_TAGS.has(tag)) {
+      found.add(tag);
+      if (found.size >= 16) break;
+    }
+  }
+
+  return [...found];
+}
+
+function tryCompileSafe(pattern: string, flags = "im"): RegExp | undefined {
   try {
-    return compileSafeRegex(pattern, "i");
+    return compileSafeRegex(pattern, flags);
   } catch {
     return undefined;
   }
@@ -46,9 +97,20 @@ function tryCompileSafe(pattern: string): RegExp | undefined {
 export class ProjectHotIndexCache {
   private readonly cache = new Map<string, ProjectHotIndex>();
   private readonly db: DatabaseSync;
+  private revisionStmt?: StatementSync;
 
   constructor(db: DatabaseSync) {
     this.db = db;
+  }
+
+  private readProjectRevision(projectId: string): number {
+    try {
+      this.revisionStmt ??= this.db.prepare("SELECT revision FROM projects WHERE project_id = ?");
+      const row = plainRow<{ revision: number }>(this.revisionStmt.get(projectId));
+      return Number(row?.revision ?? 0);
+    } catch {
+      return 0;
+    }
   }
 
   invalidate(projectId: string): void {
@@ -64,10 +126,13 @@ export class ProjectHotIndexCache {
   }
 
   getOrBuild(projectId: string): ProjectHotIndex {
+    const currentRevision = this.readProjectRevision(projectId);
     const existing = this.cache.get(projectId);
-    if (existing) return existing;
+    if (existing && existing.revision === currentRevision) {
+      return existing;
+    }
 
-    const rows = plainRows<Parameters<typeof hydrateAssetRow>[0]>(
+    const rows = plainRows<RawAssetJoinRow>(
       this.db
         .prepare(
           `SELECT * FROM assets
@@ -79,6 +144,7 @@ export class ProjectHotIndexCache {
     );
 
     const errorSigIndex = new Map<string, DualLayerAsset[]>();
+    const errorCodeIndex = new Map<string, DualLayerAsset[]>();
     const preActionGuards: CompiledPreActionGuard[] = [];
     const observationFilters: CompiledObservationFilter[] = [];
     const scriptedTools: DualLayerAsset[] = [];
@@ -95,6 +161,24 @@ export class ProjectHotIndexCache {
           const list = errorSigIndex.get(sig) ?? [];
           list.push(asset);
           errorSigIndex.set(sig, list);
+        }
+
+        // O(1) Structured Error Code index (secondary fallback when exact hash misses)
+        const codeSource = [
+          core.title,
+          core.summary,
+          core.actionPolicy.rule,
+          core.actionPolicy.verifiedFix,
+          ...core.triggerKeywords,
+          ...core.errorSignatures,
+          ...core.failureHistory.flatMap((fh) => [fh.errorSignature, fh.symptom, fh.rootCause])
+        ].join(" ");
+        for (const code of extractStructuredErrorCodes(codeSource)) {
+          const bucket = errorCodeIndex.get(code) ?? [];
+          if (!bucket.some((a) => a.assetId === asset.assetId)) {
+            bucket.push(asset);
+            errorCodeIndex.set(code, bucket);
+          }
         }
 
         // Pre-action guard matchers
@@ -187,15 +271,20 @@ export class ProjectHotIndexCache {
       return b.confidence - a.confidence;
     });
 
-    // Sort each errorSig bucket by confidence DESC
+    // Sort each errorSig & errorCode bucket by confidence DESC
     for (const list of errorSigIndex.values()) {
+      list.sort((a, b) => b.confidence - a.confidence || b.hitCount - a.hitCount);
+    }
+    for (const list of errorCodeIndex.values()) {
       list.sort((a, b) => b.confidence - a.confidence || b.hitCount - a.hitCount);
     }
 
     const index: ProjectHotIndex = {
       projectId,
+      revision: currentRevision,
       builtAt: Date.now(),
       errorSigIndex,
+      errorCodeIndex,
       preActionGuards,
       observationFilters,
       scriptedTools,
@@ -215,5 +304,43 @@ export class ProjectHotIndexCache {
     const list = idx.errorSigIndex.get(errorSignature);
     if (!list || list.length === 0) return [];
     return list.filter((asset) => assertPolicyKeyAllowed(asset.policyKey, reqPolicyKey));
+  }
+
+  lookupByErrorCode(
+    projectId: string,
+    errorCodeOrText: string,
+    reqPolicyKey: PolicyKey
+  ): { matchedCode?: string; assets: DualLayerAsset[] } {
+    const idx = this.getOrBuild(projectId);
+    if (idx.errorCodeIndex.size === 0) return { assets: [] };
+
+    const trimmed = errorCodeOrText.trim().toUpperCase();
+    const candidates = new Set<string>();
+    if (/^[A-Z0-9_]{3,48}$/.test(trimmed)) {
+      candidates.add(trimmed);
+    }
+    for (const c of extractStructuredErrorCodes(errorCodeOrText)) {
+      candidates.add(c);
+    }
+
+    const matchedAssets = new Map<string, DualLayerAsset>();
+    let matchedCode: string | undefined;
+
+    for (const code of candidates) {
+      const list = idx.errorCodeIndex.get(code);
+      if (!list || list.length === 0) continue;
+      for (const asset of list) {
+        if (!assertPolicyKeyAllowed(asset.policyKey, reqPolicyKey)) continue;
+        if (!matchedCode) matchedCode = code;
+        if (!matchedAssets.has(asset.assetId)) {
+          matchedAssets.set(asset.assetId, asset);
+        }
+      }
+    }
+
+    const sorted = [...matchedAssets.values()].sort(
+      (a, b) => b.confidence - a.confidence || b.hitCount - a.hitCount
+    );
+    return { matchedCode, assets: sorted };
   }
 }

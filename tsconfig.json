@@ -17,6 +17,7 @@
     { "path": "packages/proxy-llm" },
     { "path": "packages/proxy-mcp" },
     { "path": "packages/daemon" },
-    { "path": "packages/cli" }
+    { "path": "packages/cli" },
+    { "path": "packages/eval-ab" }
   ]
 }

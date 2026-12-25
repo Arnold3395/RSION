@@ -6,7 +6,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { startRsionDaemon, type RsionDaemonHandle } from "@rsion/daemon";
 import { loadRsionConfig } from "@rsion/storage";
 import { DualLayerAssetSchema, RsionConfigSchema } from "@rsion/uhal";
-import { resolveCliHookFastPath, runCli, runCliHookFast, type CliExecutionContext } from "./index.js";
+import {
+  resolveCliHookFastPath,
+  resolveEventTimeoutMs,
+  runCli,
+  runCliHookFast,
+  type CliExecutionContext
+} from "./index.js";
 
 const tempDirs: string[] = [];
 const openDaemons: RsionDaemonHandle[] = [];
@@ -550,4 +556,18 @@ describe("@rsion/cli — Init, Attach/Detach, Governance (AT-18), Read-Only Fall
       await execCli(["daemon", "stop"], ctxB);
     }
   }, 20_000);
+
+  it("resolves tiered CLI hook timeouts (45ms PreToolUse, 150ms SessionStart/Prompt/PreCompact, 100ms Post/Stop/SessionEnd) with overrides", () => {
+    expect(resolveEventTimeoutMs("PreToolUse", undefined, {})).toBe(45);
+    expect(resolveEventTimeoutMs("SessionStart", undefined, {})).toBe(150);
+    expect(resolveEventTimeoutMs("UserPromptSubmit", undefined, {})).toBe(150);
+    expect(resolveEventTimeoutMs("PreCompact", undefined, {})).toBe(150);
+    expect(resolveEventTimeoutMs("PostToolUse", undefined, {})).toBe(100);
+    expect(resolveEventTimeoutMs("PostToolUseFailure", undefined, {})).toBe(100);
+    expect(resolveEventTimeoutMs("Stop", undefined, {})).toBe(100);
+    expect(resolveEventTimeoutMs("SessionEnd", undefined, {})).toBe(100);
+
+    expect(resolveEventTimeoutMs("SessionStart", 45, { RSION_HOOK_TIMEOUT_MS: "400" })).toBe(45);
+    expect(resolveEventTimeoutMs("PreToolUse", undefined, { RSION_HOOK_TIMEOUT_MS: "400" })).toBe(400);
+  });
 });

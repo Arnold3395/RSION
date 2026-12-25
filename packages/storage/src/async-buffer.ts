@@ -24,6 +24,12 @@ export type BufferedWriteOp =
       record: InterventionRecord;
     }
   | {
+      kind: "intervention_coverage";
+      interventionId: string;
+      followedRatio?: number;
+      coverageJson: string;
+    }
+  | {
       kind: "observation_snapshot";
       snapshotId: string;
       projectId: string;
@@ -270,6 +276,14 @@ export class AsyncWriteBuffer {
           rec.outcomeDelta ?? null,
           rec.ts
         );
+        break;
+      }
+      case "intervention_coverage": {
+        db.prepare(
+          `UPDATE interventions
+           SET followed_ratio = ?, coverage_json = ?
+           WHERE intervention_id = ?`
+        ).run(op.followedRatio ?? null, op.coverageJson, op.interventionId);
         break;
       }
       case "observation_snapshot": {

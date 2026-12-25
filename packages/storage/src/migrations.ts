@@ -265,6 +265,24 @@ CREATE TABLE IF NOT EXISTS proxy_decorations (
 );
 CREATE INDEX IF NOT EXISTS idx_proxy_decorations_created ON proxy_decorations(created_at);
 `
+  },
+  {
+    version: 2,
+    name: "002_revision_and_baselines",
+    sql: `
+ALTER TABLE projects ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE assets ADD COLUMN negative_transfer_count INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS project_baselines (
+  project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+  niche_bucket TEXT NOT NULL,
+  sample_count INTEGER NOT NULL DEFAULT 0,
+  avg_tool_calls REAL NOT NULL DEFAULT 0,
+  avg_raw_tokens REAL NOT NULL DEFAULT 0,
+  fail_rate REAL NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, niche_bucket)
+);
+`
   }
 ];
 

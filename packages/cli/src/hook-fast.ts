@@ -15,6 +15,19 @@ const DEFAULT_PORT = 19421;
 const DEFAULT_TIMEOUT_MS = 45;
 const SPAWN_LOCK_TTL_MS = 5_000;
 
+const EVENT_TIMEOUT_TIERS_MS: Readonly<Record<string, number>> = {
+  PreToolUse: 45,
+  SessionStart: 150,
+  UserPromptSubmit: 150,
+  PreCompact: 150,
+  PostCompact: 150,
+  PostToolUse: 100,
+  PostToolUseFailure: 100,
+  Stop: 100,
+  SubagentStop: 100,
+  SessionEnd: 100
+};
+
 export interface CliHookFastOptions {
   host: "claude" | "codex";
   event: string;
@@ -107,7 +120,8 @@ function isEnvTruthy(value: string | undefined): boolean {
   return normalized === "1" || normalized === "true" || normalized === "yes";
 }
 
-function resolveTimeoutMs(
+export function resolveEventTimeoutMs(
+  event: string,
   explicitTimeoutMs?: number,
   env: Record<string, string | undefined> = process.env
 ): number {
@@ -119,7 +133,7 @@ function resolveTimeoutMs(
     const n = Number(envTimeout);
     if (n > 0 && n <= 30_000) return n;
   }
-  return DEFAULT_TIMEOUT_MS;
+  return EVENT_TIMEOUT_TIERS_MS[event] ?? DEFAULT_TIMEOUT_MS;
 }
 
 function tryDebouncedSpawn(
@@ -188,7 +202,7 @@ export function runCliHookFast(options: CliHookFastOptions): Promise<CliHookFast
   const rsionHome = getRsionHome(options.rsionHome, env);
   const port = discoverPort(rsionHome, options.port, env);
   const token = loadToken(rsionHome, options.authToken);
-  const timeoutMs = resolveTimeoutMs(options.timeoutMs, env);
+  const timeoutMs = resolveEventTimeoutMs(options.event, options.timeoutMs, env);
   const bodyBuf = Buffer.from(options.stdinText.trim() ? options.stdinText : "{}", "utf8");
   const reqPath = `/v1/hooks/${encodeURIComponent(options.host)}/${encodeURIComponent(options.event)}`;
 

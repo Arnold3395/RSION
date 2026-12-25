@@ -240,6 +240,7 @@ export const DualLayerAssetSchema = z.object({
   hitCount: z.number().int().nonnegative().default(0),
   successCount: z.number().int().nonnegative().default(0),
   failCount: z.number().int().nonnegative().default(0),
+  negativeTransferCount: z.number().int().nonnegative().default(0),
   breakEvenRatio: z.number().nonnegative().default(0),
   roiTokensSaved: z.number().int().nonnegative().default(0),
   roiCostUsd: z.number().nonnegative().default(0),

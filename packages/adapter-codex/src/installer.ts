@@ -82,6 +82,35 @@ export interface CodexInspectResult {
 }
 
 const MATCHER_EVENTS = new Set<CodexHookEventName>(["PreToolUse", "PostToolUse"]);
+const DEFAULT_HOOK_TIMEOUT_MS = 45;
+const EVENT_TIMEOUT_TIERS_MS: Readonly<Record<string, number>> = {
+  PreToolUse: 45,
+  SessionStart: 150,
+  UserPromptSubmit: 150,
+  PreCompact: 150,
+  PostCompact: 150,
+  PostToolUse: 100,
+  PostToolUseFailure: 100,
+  Stop: 100,
+  SubagentStop: 100,
+  SessionEnd: 100
+};
+
+export function resolveEventTimeoutMs(
+  event: string,
+  explicitTimeoutMs?: number,
+  env: Record<string, string | undefined> = process.env
+): number {
+  if (explicitTimeoutMs !== undefined && Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0) {
+    return explicitTimeoutMs;
+  }
+  const envTimeout = env["RSION_HOOK_TIMEOUT_MS"]?.trim();
+  if (envTimeout && /^\d+$/.test(envTimeout)) {
+    const n = Number(envTimeout);
+    if (n > 0 && n <= 30_000) return n;
+  }
+  return EVENT_TIMEOUT_TIERS_MS[event] ?? DEFAULT_HOOK_TIMEOUT_MS;
+}
 
 function toForwardSlashes(p: string): string {
   return p.replace(/\\/g, "/");
@@ -211,6 +240,8 @@ export function buildCodexHookCommand(
     daemonPort?: number;
     hookFastScriptPath?: string;
     platform?: NodeJS.Platform;
+    timeoutMs?: number;
+    env?: Record<string, string | undefined>;
   }
 ): string {
   const platform = options.platform ?? process.platform;
@@ -219,10 +250,12 @@ export function buildCodexHookCommand(
 
   if (options.transport === "curl") {
     const curlAuthFwd = toForwardSlashes(path.join(options.rsionHome, ".curl_auth"));
+    const timeoutMs = resolveEventTimeoutMs(event, options.timeoutMs, options.env ?? {});
+    const maxTimeSec = (timeoutMs / 1000).toFixed(3);
     if (platform === "win32") {
-      return `curl.exe -s --max-time 0.045 --config '${escapePowerShellSingleQuoted(curlAuthFwd)}' -H 'Content-Type: application/json' --data-binary '@-' ${url}; exit 0`;
+      return `curl.exe -s --max-time ${maxTimeSec} --config '${escapePowerShellSingleQuoted(curlAuthFwd)}' -H 'Content-Type: application/json' --data-binary '@-' ${url}; exit 0`;
     }
-    return `curl -s --max-time 0.045 --config "${curlAuthFwd}" -H "Content-Type: application/json" --data-binary @- ${url} || exit 0`;
+    return `curl -s --max-time ${maxTimeSec} --config "${curlAuthFwd}" -H "Content-Type: application/json" --data-binary @- ${url} || exit 0`;
   }
 
   const hookFastFwd = toForwardSlashes(

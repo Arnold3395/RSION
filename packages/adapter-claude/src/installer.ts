@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_PORTS } from "@rsion/uhal";
 import { resolveRsionHome } from "@rsion/sdk-ts";
+import { resolveEventTimeoutMs } from "./hook-fast.js";
 import { CLAUDE_HOOK_EVENTS, type ClaudeHookEventName } from "./translator.js";
 
 export type ClaudeHookTransport = "auto" | "curl" | "node";
@@ -185,6 +186,8 @@ export function buildClaudeHookCommand(
     daemonPort?: number;
     hookFastScriptPath?: string;
     platform?: NodeJS.Platform;
+    timeoutMs?: number;
+    env?: Record<string, string | undefined>;
   }
 ): string {
   const platform = options.platform ?? process.platform;
@@ -194,9 +197,11 @@ export function buildClaudeHookCommand(
     const curlBin = platform === "win32" ? "curl.exe" : "curl";
     const curlAuthFwd = toForwardSlashes(path.join(options.rsionHome, ".curl_auth"));
     const url = `http://127.0.0.1:${port}/v1/hooks/claude/${event}`;
+    const timeoutMs = resolveEventTimeoutMs(event, options.timeoutMs, options.env ?? {});
+    const maxTimeSec = (timeoutMs / 1000).toFixed(3);
     // `|| exit 0` works identically across POSIX `/bin/sh`, Git Bash, and Windows `cmd.exe`,
     // coercing any curl failure (including exit 2) to clean exit 0!
-    return `${curlBin} -s --max-time 0.045 --config "${curlAuthFwd}" -H "Content-Type: application/json" --data-binary @- ${url} || exit 0`;
+    return `${curlBin} -s --max-time ${maxTimeSec} --config "${curlAuthFwd}" -H "Content-Type: application/json" --data-binary @- ${url} || exit 0`;
   }
 
   const hookFastFwd = toForwardSlashes(

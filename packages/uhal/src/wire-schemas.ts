@@ -63,6 +63,16 @@ export const SkillStepWireSchema = z
   })
   .strict();
 
+export const ScriptedToolWireSchema = z
+  .object({
+    toolName: z.string().regex(/^rsion_tool_[a-z0-9_]{2,48}$/),
+    description: z.string().min(5).max(512),
+    argvTemplate: z.array(z.string()).min(1).max(16),
+    timeoutMs: z.number().int().min(100).max(600000)
+  })
+  .strict();
+export type ScriptedToolWire = z.infer<typeof ScriptedToolWireSchema>;
+
 export const SkillWireSchema = z
   .object({
     name: z.string().min(3).max(80),
@@ -74,6 +84,7 @@ export const SkillWireSchema = z
     steps: z.array(SkillStepWireSchema).min(2).max(20),
     antiPatterns: z.array(z.string()).max(10),
     verificationChecklist: z.array(z.string()).min(1).max(10),
+    scriptedTool: ScriptedToolWireSchema.nullable(),
     confidence: z.number().min(0).max(1)
   })
   .strict();
@@ -193,6 +204,18 @@ export const MetaReviewWireSchema = z
   .strict();
 export type MetaReviewWire = z.infer<typeof MetaReviewWireSchema>;
 
+export const ReflectionPlanWireSchema = z
+  .object({
+    genes: z.array(GeneWireSchema).max(2),
+    playbookEntries: PlaybookDeltaWireSchema.shape.entries,
+    filterPlugin: FilterPluginWireSchema.nullable(),
+    skillAction: z.enum(["none", "create", "update_existing", "pin_patch"]),
+    targetSkillSlug: z.string().max(64).nullable(),
+    skillRationale: z.string().max(300)
+  })
+  .strict();
+export type ReflectionPlanWire = z.infer<typeof ReflectionPlanWireSchema>;
+
 function normalizeOpenAIStrictNode(node: unknown): unknown {
   if (Array.isArray(node)) {
     return node.map(normalizeOpenAIStrictNode);
@@ -259,6 +282,8 @@ export function exportJsonSchemas(): Record<string, Record<string, unknown>> {
     FilterPluginWire: toOpenAIStrictJsonSchema(FilterPluginWireSchema),
     PinPatchWire: toOpenAIStrictJsonSchema(PinPatchWireSchema),
     RubricCriticWire: toOpenAIStrictJsonSchema(RubricCriticWireSchema),
-    MetaReviewWire: toOpenAIStrictJsonSchema(MetaReviewWireSchema)
+    MetaReviewWire: toOpenAIStrictJsonSchema(MetaReviewWireSchema),
+    ScriptedToolWire: toOpenAIStrictJsonSchema(ScriptedToolWireSchema),
+    ReflectionPlanWire: toOpenAIStrictJsonSchema(ReflectionPlanWireSchema)
   };
 }

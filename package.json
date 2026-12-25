@@ -16,7 +16,13 @@
     "test:unit": "tsc -b && vitest run packages",
     "test:e2e": "tsc -b && vitest run tests/e2e-cross-agent",
     "test:bench": "tsc -b && vitest run tests/benchmarks",
-    "test:live": "tsc -b && vitest run tests/e2e-cross-agent/live-cloud.test.ts"
+    "test:live": "tsc -b && vitest run tests/e2e-cross-agent/live-cloud.test.ts",
+    "eval:ab": "tsc -b && node packages/eval-ab/dist/cli.js",
+    "eval:ab:dry": "tsc -b && node packages/eval-ab/dist/cli.js --mode dry-run",
+    "eval:ab:live": "tsc -b && node packages/eval-ab/dist/cli.js --mode live",
+    "eval:swebench-cl": "tsc -b && node packages/eval-ab/dist/cli-swebench-cl.js",
+    "eval:swebench-cl:dry": "tsc -b && node packages/eval-ab/dist/cli-swebench-cl.js --mode dry-run",
+    "eval:swebench-cl:live": "tsc -b && node packages/eval-ab/dist/cli-swebench-cl.js --mode live"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.32.0",
@@ -27,6 +33,7 @@
     "@rsion/cloud-router": "workspace:*",
     "@rsion/core": "workspace:*",
     "@rsion/daemon": "workspace:*",
+    "@rsion/eval-ab": "workspace:*",
     "@rsion/projector": "workspace:*",
     "@rsion/proxy-llm": "workspace:*",
     "@rsion/proxy-mcp": "workspace:*",

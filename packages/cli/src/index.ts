@@ -19,6 +19,7 @@ export {
   type ResolvedCliContext
 } from "./context.js";
 export {
+  resolveEventTimeoutMs,
   runCliHookFast,
   type CliHookFastOptions,
   type CliHookFastResult

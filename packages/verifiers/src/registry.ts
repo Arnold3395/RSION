@@ -65,9 +65,34 @@ export function aggregateVerifierOutcomes(
   const userOutcomes = outcomes.filter((o) => !isMachineVerifier(o.verifierId));
   const userFails = userOutcomes.filter((o) => o.outcome === "verified_fail" && o.confidence >= 0.75);
 
-  // 2a. Explicit machine verified_fail (>= 0.75) always wins over other passes.
+  // 2a. Explicit machine verified_fail (>= 0.75) wins over other passes, UNLESS every machine failure
+  // was strictly an exploratory `http.request` error from `mcp_api_sql` that happened strictly earlier than a
+  // higher-confidence `cli_code_git` `verified_pass`.
+  let supersededExploratoryHttpFail = false;
   if (machineFails.length > 0) {
-    return pickHighestConfidence(machineFails);
+    const topFail = pickHighestConfidence(machineFails);
+    const onlyExploratoryHttpFails = machineFails.every((mf) => {
+      if (mf.verifierId !== "mcp_api_sql") return false;
+      const errs = mf.evidence["unresolvedErrors"];
+      if (!Array.isArray(errs) || errs.length === 0) return false;
+      return errs.every(
+        (e) =>
+          e &&
+          typeof e === "object" &&
+          (e as Record<string, unknown>)["canonicalAction"] === "http.request"
+      );
+    });
+    const maxHttpFailTs = machineFails.reduce((mx, mf) => Math.max(mx, getLatestEvidenceTs(mf) ?? -1), -1);
+    const laterHigherCliPass = machinePasses.some((mp) => {
+      if (mp.verifierId !== "cli_code_git" || mp.confidence <= topFail.confidence) return false;
+      const passTs = getLatestEvidenceTs(mp);
+      return passTs !== undefined && maxHttpFailTs >= 0 && passTs > maxHttpFailTs;
+    });
+    if (onlyExploratoryHttpFails && laterHigherCliPass) {
+      supersededExploratoryHttpFail = true;
+    } else {
+      return topFail;
+    }
   }
 
   // 2b. Explicit user steering verified_fail (>= 0.75) wins UNLESS a machine verifier
@@ -100,7 +125,16 @@ export function aggregateVerifierOutcomes(
 
   // 3. Highest-confidence machine verifier verified_pass
   if (machinePasses.length > 0) {
-    return pickHighestConfidence(machinePasses);
+    const topPass = pickHighestConfidence(machinePasses);
+    return supersededExploratoryHttpFail
+      ? {
+          ...topPass,
+          evidence: {
+            ...topPass.evidence,
+            supersededExploratoryHttpFail: true
+          }
+        }
+      : topPass;
   }
 
   // 4. User steering / rubric critic outcome (preferred over inconclusive machine outcome)

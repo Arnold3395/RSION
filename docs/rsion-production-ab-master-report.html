@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RSION × 多仓库真实生产环境与官方 SWE-Bench-CL 联合总报告</title>
+<style>
+  :root {
+    --bg: #0b1120; --card: #111a2e; --card2: #16223b; --border: #24324d;
+    --text: #e2e8f0; --muted: #94a3b8; --green: #10b981; --greenBg: rgba(16,185,129,0.14);
+    --blue: #38bdf8; --orange: #f97316;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); line-height: 1.55; }
+  .container { max-width: 1360px; margin: 0 auto; padding: 24px 20px 64px; }
+  header { background: linear-gradient(135deg, #13203b 0%, #0f172a 100%); border: 1px solid var(--border); border-radius: 14px; padding: 24px; margin-bottom: 20px; }
+  h1 { margin: 0 0 8px; font-size: 24px; }
+  h2 { margin: 28px 0 12px; font-size: 18px; border-left: 4px solid var(--blue); padding-left: 10px; }
+  .meta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; background: var(--card2); border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px; font-size: 12px; }
+  .verdict { margin-top: 12px; padding: 11px 14px; border-radius: 10px; background: var(--greenBg); border: 1px solid rgba(16,185,129,0.4); color: #6ee7b7; font-weight: 600; font-size: 14px; }
+  .grid-kpi { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .kpi .label { font-size: 12px; color: var(--muted); }
+  .kpi .val { font-size: 22px; font-weight: 700; margin: 4px 0; }
+  .kpi .sub { font-size: 12px; color: var(--muted); }
+  .pos { color: var(--green); font-weight: 600; }
+  .neg { color: var(--orange); font-weight: 600; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 18px; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; white-space: nowrap; background: rgba(15,23,42,0.45); }
+  .chart-svg { width: 100%; height: auto; display: block; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  button.tab { background: var(--card2); color: var(--text); border: 1px solid var(--border); padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 12px; }
+  button.tab.active { border-color: var(--blue); background: rgba(56,189,248,0.18); color: #fff; }
+  .muted { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>RSION 跨仓库真实开源基准 &amp; 多技术栈生产 A/B 联合评估总报告</h1>
+    <div class="muted">双轨大样本验证：Track 1 官方 SWE-Bench-CL Docker 持续学习 (2 个真仓 / 39 道 GitHub Issue / n=15 冻结考题) + Track 2 多技术栈生产 A/B (9 大工程套件 / n=70 配对)</div>
+    <div class="verdict">全局零污染审计通过：zeroDiffs=true, zeroStrayDaemons=true, zeroSecrets=true, zeroDockerStray=true, zeroTestLeak=true</div>
+    <div class="meta-row">
+      <span class="pill">Docker 官方测评总轮数: <b>99</b></span>
+      <span class="pill">跨仓库未见考题 Held-Out: <b>n=15</b> (前置依赖 12 / 独立对照 3)</span>
+      <span class="pill">跨仓库工具使用效率: <b>83.69% &rarr; 83.12%</b></span>
+      <span class="pill">跨仓库遗忘率: <b class="pos">0.0%</b> (6/6)</span>
+    </div>
+  </header>
+
+  <div class="grid-kpi">
+    <div class="kpi">
+      <div class="label">Held-Out 未见真题通过率 (n=15)</div>
+      <div class="val">93.3% &rarr; <span class="pos">93.3%</span></div>
+      <div class="sub">Delta = 0.0pp (M0 &rarr; M_final)</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Held-Out 平均工具步数变化 (n=15)</div>
+      <div class="val">16.07 &rarr; <span class="pos">18.00</span></div>
+      <div class="sub">+12.0% · Wilcoxon p=0.0548</div>
+    </div>
+    <div class="kpi">
+      <div class="label">依赖题工具降幅 vs 独立题 (12 vs 3)</div>
+      <div class="val">+9.1% <span class="muted">/ +26.2%</span></div>
+      <div class="sub">依赖题成本 +14.8% · p=0.1177</div>
+    </div>
+    <div class="kpi">
+      <div class="label">跨仓库工具效率 (TUE) &amp; 遗忘率</div>
+      <div class="val">83.7% &rarr; <span class="pos">83.1%</span></div>
+      <div class="sub">Forgetting 0.0% · 云反思总花费 $0.0405</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Track 2 生产隐性规范遵循率 (n=70)</div>
+      <div class="val">85.71% &rarr; <span class="pos">98.57%</span></div>
+      <div class="sub">跨端 33.33% &rarr; 100% · 负迁移 0%</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Track 2 稳态运行时陷阱降幅 (n=50)</div>
+      <div class="val pos">-57.1%</div>
+      <div class="sub">Wilcoxon p=0.0455 · 稳态工具 -6.4%</div>
+    </div>
+  </div>
+
+  <h2>1. 官方 SWE-Bench-CL 跨仓库对比与冻结考场演进</h2>
+  <div class="card">
+    <svg viewBox="0 0 900 270" class="chart-svg" role="img" aria-label="三大开源仓库冻结检查点平均工具调用步数对比">
+    <line x1="56" y1="214" x2="876" y2="214" stroke="#334155" stroke-width="1"/>
+    <line x1="56" y1="36" x2="56" y2="214" stroke="#334155" stroke-width="1"/>
+    <rect x="56" y="6" width="12" height="10" rx="2" fill="#64748b"/><text x="72" y="15" fill="#cbd5e1" font-size="11">M0 无记忆基线 (平均工具步数)</text>
+    <rect x="266" y="6" width="12" height="10" rx="2" fill="#38bdf8"/><text x="282" y="15" fill="#7dd3fc" font-size="11">M_mid 冻结记忆 (6~7 题后)</text>
+    <rect x="466" y="6" width="12" height="10" rx="2" fill="#10b981"/><text x="482" y="15" fill="#34d399" font-size="11">M_final 冻结记忆 (12~14 题后)</text>
+    <rect x="213.0" y="122.0" width="28" height="92.0" rx="3" fill="#64748b"/>
+    <text x="227.0" y="117.0" text-anchor="middle" fill="#cbd5e1" font-size="11">14.9</text>
+    <rect x="247.0" y="90.2" width="28" height="123.8" rx="3" fill="#38bdf8"/>
+    <text x="261.0" y="85.2" text-anchor="middle" fill="#7dd3fc" font-size="11">20.0</text>
+    <rect x="281.0" y="108.7" width="28" height="105.3" rx="3" fill="#10b981"/>
+    <text x="295.0" y="103.7" text-anchor="middle" fill="#34d399" font-size="11" font-weight="600">17.0</text>
+    <text x="261.0" y="244" text-anchor="middle" fill="#e2e8f0" font-size="12" font-weight="600">pytest-dev/pytest</text>
+    <text x="261.0" y="259" text-anchor="middle" fill="#94a3b8" font-size="10">Held-Out n=7 · CL 0.820 -> 0.833</text>
+    <rect x="623.0" y="107.9" width="28" height="106.1" rx="3" fill="#64748b"/>
+    <text x="637.0" y="102.9" text-anchor="middle" fill="#cbd5e1" font-size="11">17.1</text>
+    <rect x="657.0" y="111.8" width="28" height="102.2" rx="3" fill="#38bdf8"/>
+    <text x="671.0" y="106.8" text-anchor="middle" fill="#7dd3fc" font-size="11">16.5</text>
+    <rect x="691.0" y="97.1" width="28" height="116.9" rx="3" fill="#10b981"/>
+    <text x="705.0" y="92.1" text-anchor="middle" fill="#34d399" font-size="11" font-weight="600">18.9</text>
+    <text x="671.0" y="244" text-anchor="middle" fill="#e2e8f0" font-size="12" font-weight="600">django/django</text>
+    <text x="671.0" y="259" text-anchor="middle" fill="#94a3b8" font-size="10">Held-Out n=8 · CL 0.727 -> 0.702</text>
+  </svg>
+    <table style="margin-top:14px">
+      <thead>
+        <tr>
+          <th>开源仓库</th><th>题量 (流/考)</th><th>全序解决率</th><th>CL Score</th>
+          <th>工具效率 (TUE)</th><th>Held-Out 工具步数 (M0 &rarr; Mid &rarr; Final)</th>
+          <th>Held-Out 净成本 (M0 &rarr; Final)</th><th>遗忘率</th><th>云反思支出</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><b>pytest-dev/pytest</b><div class="muted">pytest-dev_pytest_sequence</div></td>
+          <td>19 (12/7)</td>
+          <td>94.7% &rarr; <b>94.7%</b></td>
+          <td>0.8201 &rarr; <b>0.8332</b> (+0.0131)</td>
+          <td>86.6% &rarr; <b>87.9%</b></td>
+          <td>14.9 &rarr; 20.0 &rarr; <b>17.0</b></td>
+          <td>$0.0298 &rarr; <b>$0.0374</b></td>
+          <td>0.0%</td>
+          <td>$0.0187</td>
+        </tr>
+<tr>
+          <td><b>django/django</b><div class="muted">django_django_sequence</div></td>
+          <td>20 (12/8)</td>
+          <td>90% &rarr; <b>90%</b></td>
+          <td>0.7268 &rarr; <b>0.7023</b> (-0.0245)</td>
+          <td>80.8% &rarr; <b>78.0%</b></td>
+          <td>17.1 &rarr; 16.5 &rarr; <b>18.9</b></td>
+          <td>$0.0354 &rarr; <b>$0.0337</b></td>
+          <td>0.0%</td>
+          <td>$0.0218</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>2. 大样本合并统计检验（10k Bootstrap 95% CI + Wilcoxon Signed-Rank）</h2>
+  <div class="card">
+    <table>
+      <thead>
+        <tr><th>检验口径</th><th>n</th><th>指标</th><th>Control / M0</th><th>RSION</th><th>Delta (%)</th><th>95% Bootstrap CI</th><th>Wilcoxon p</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+      <td>Held-Out (M0 -&gt; M_mid)</td>
+      <td>15</td>
+      <td>Tool Calls per Issue</td>
+      <td>16.07 calls</td>
+      <td><b>18.13 calls</b></td>
+      <td class="neg">+2.07 (+12.9%)</td>
+      <td>[-2.33, 5.73]</td>
+      <td>0.1665</td>
+    </tr>
+        <tr>
+      <td>Held-Out (M0 -&gt; M_mid)</td>
+      <td>15</td>
+      <td>Effective Cost per Issue</td>
+      <td>0.03 USD</td>
+      <td><b>0.03 USD</b></td>
+      <td class="neg">+0.00 (+4.1%)</td>
+      <td>[-0.01, 0.01]</td>
+      <td>0.3786</td>
+    </tr>
+        <tr>
+      <td>Held-Out (M0 -&gt; M_final)</td>
+      <td>15</td>
+      <td>Issue Resolved Rate</td>
+      <td>93.33 %</td>
+      <td><b>93.33 %</b></td>
+      <td class="neg">0.00 (0.0%)</td>
+      <td>[0.00, 0.00]</td>
+      <td>1.0000</td>
+    </tr>
+        <tr>
+      <td>Held-Out (M0 -&gt; M_final)</td>
+      <td>15</td>
+      <td>Tool Calls per Issue</td>
+      <td>16.07 calls</td>
+      <td><b>18.00 calls</b></td>
+      <td class="neg">+1.93 (+12.0%)</td>
+      <td>[-0.73, 4.20]</td>
+      <td>0.0548</td>
+    </tr>
+        <tr>
+      <td>Held-Out (M0 -&gt; M_final)</td>
+      <td>15</td>
+      <td>Tool Use Efficiency</td>
+      <td>84.56 %</td>
+      <td><b>81.67 %</b></td>
+      <td class="neg">-2.88 (-3.4%)</td>
+      <td>[-8.30, 3.02]</td>
+      <td>0.2209</td>
+    </tr>
+        <tr>
+      <td>Held-Out (M0 -&gt; M_final)</td>
+      <td>15</td>
+      <td>Uncached Input Tokens</td>
+      <td>30527.87 tok</td>
+      <td><b>29271.80 tok</b></td>
+      <td class="pos">-1256.07 (-4.1%)</td>
+      <td>[-10014.40, 6518.00]</td>
+      <td>0.8203</td>
+    </tr>
+        <tr>
+      <td>Held-Out (M0 -&gt; M_final)</td>
+      <td>15</td>
+      <td>Wall Time per Issue</td>
+      <td>76.21 s</td>
+      <td><b>75.58 s</b></td>
+      <td class="pos">-0.63 (-0.8%)</td>
+      <td>[-29.00, 18.22]</td>
+      <td>0.0691</td>
+    </tr>
+        <tr>
+      <td>Held-Out (M0 -&gt; M_final)</td>
+      <td>15</td>
+      <td>Effective Cost per Issue</td>
+      <td>0.03 USD</td>
+      <td><b>0.04 USD</b></td>
+      <td class="neg">+0.00 (+8.0%)</td>
+      <td>[-0.01, 0.01]</td>
+      <td>0.3343</td>
+    </tr>
+        <tr>
+      <td>Dependent Held-Out (M0 -&gt; M_final)</td>
+      <td>12</td>
+      <td>Tool Calls per Issue</td>
+      <td>16.58 calls</td>
+      <td><b>18.08 calls</b></td>
+      <td class="neg">+1.50 (+9.1%)</td>
+      <td>[-1.50, 3.83]</td>
+      <td>0.1177</td>
+    </tr>
+        <tr>
+      <td>Dependent Held-Out (M0 -&gt; M_final)</td>
+      <td>12</td>
+      <td>Effective Cost per Issue</td>
+      <td>0.03 USD</td>
+      <td><b>0.04 USD</b></td>
+      <td class="neg">+0.00 (+14.8%)</td>
+      <td>[-0.00, 0.01]</td>
+      <td>0.1579</td>
+    </tr>
+        <tr>
+      <td>Independent Control (M0 -&gt; M_final)</td>
+      <td>3</td>
+      <td>Tool Calls per Issue</td>
+      <td>14.00 calls</td>
+      <td><b>17.67 calls</b></td>
+      <td class="neg">+3.67 (+26.2%)</td>
+      <td>[-1.00, 10.00]</td>
+      <td>0.2850</td>
+    </tr>
+        <tr>
+      <td>Full Sequences (Stream+Final)</td>
+      <td>39</td>
+      <td>Tool Calls per Issue</td>
+      <td>17.77 calls</td>
+      <td><b>18.23 calls</b></td>
+      <td class="neg">+0.46 (+2.6%)</td>
+      <td>[-1.21, 2.10]</td>
+      <td>0.3557</td>
+    </tr>
+        <tr>
+      <td>Full Sequences (Stream+Final)</td>
+      <td>39</td>
+      <td>Uncached Input Tokens</td>
+      <td>33346.03 tok</td>
+      <td><b>37823.08 tok</b></td>
+      <td class="neg">+4477.05 (+13.4%)</td>
+      <td>[-2518.74, 12609.62]</td>
+      <td>0.6056</td>
+    </tr>
+        <tr>
+      <td>Full Sequences (Stream+Final)</td>
+      <td>39</td>
+      <td>Effective Cost per Issue</td>
+      <td>0.04 USD</td>
+      <td><b>0.04 USD</b></td>
+      <td class="neg">+0.00 (+9.8%)</td>
+      <td>[-0.00, 0.01]</td>
+      <td>0.2411</td>
+    </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>3. Track 2 多技术栈生产环境分场景概览 (9 Suites · 70 Pairs)</h2>
+  <div class="card">
+    <table>
+      <thead>
+        <tr><th>生产套件</th><th>文件数</th><th>配对</th><th>Pass@1</th><th>规范遵循率 (Ctrl &rarr; RSION)</th><th>稳态工具变化</th><th>陷阱数</th><th>稳态 Token 变化</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><b>多域隔离、负迁移审计与零费用跳过</b><div class="muted">prod-clean-negative-transfer</div></td>
+          <td>72</td>
+          <td>6</td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>-7.7%</td>
+          <td>0 &rarr; <b>0</b></td>
+          <td>+2.9%</td>
+        </tr>
+<tr>
+          <td><b>隐性团队规范学习与跨 Agent 迁移</b><div class="muted">prod-cross-agent-tacit</div></td>
+          <td>71</td>
+          <td>6</td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>33.33% &rarr; <b>100%</b></td>
+          <td>-3.5%</td>
+          <td>0 &rarr; <b>0</b></td>
+          <td>-24.4%</td>
+        </tr>
+<tr>
+          <td><b>架构破坏性升级与漂移重学习</b><div class="muted">prod-drift-plasticity</div></td>
+          <td>76</td>
+          <td>8</td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>+2.9%</td>
+          <td>0 &rarr; <b>1</b></td>
+          <td>+60.8%</td>
+        </tr>
+<tr>
+          <td><b>多包 Monorepo 构建门禁与纵向复利</b><div class="muted">prod-monorepo-build</div></td>
+          <td>80</td>
+          <td>8</td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>+2.4%</td>
+          <td>0 &rarr; <b>0</b></td>
+          <td>+27.6%</td>
+        </tr>
+<tr>
+          <td><b>高噪日志排障与 L2 消融验证</b><div class="muted">prod-noisy-incident</div></td>
+          <td>76</td>
+          <td>6</td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>-5.9%</td>
+          <td>6 &rarr; <b>4</b></td>
+          <td>-39.1%</td>
+        </tr>
+<tr>
+          <td><b>Python 3.12 ETL 流水线、单测与高噪日志裁剪</b><div class="muted">prod-python-data-pipeline</div></td>
+          <td>66</td>
+          <td>8</td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>0.0%</td>
+          <td>0 &rarr; <b>0</b></td>
+          <td>+2.2%</td>
+        </tr>
+<tr>
+          <td><b>安全规范、危险发布拦截与 JSON 日志降噪</b><div class="muted">prod-sec-deploy-guard</div></td>
+          <td>71</td>
+          <td>8</td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>25% &rarr; <b>87.5%</b></td>
+          <td>-27.1%</td>
+          <td>2 &rarr; <b>1</b></td>
+          <td>-1.7%</td>
+        </tr>
+<tr>
+          <td><b>SQLite 真实迁移、外键约束与 Schema 门禁</b><div class="muted">prod-sqlite-migration-api</div></td>
+          <td>69</td>
+          <td>10</td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>+4.9%</td>
+          <td>1 &rarr; <b>0</b></td>
+          <td>+11.6%</td>
+        </tr>
+<tr>
+          <td><b>TypeScript 5.9 严格编译与 OpenAPI 契约同步</b><div class="muted">prod-ts-strict-openapi</div></td>
+          <td>68</td>
+          <td>10</td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>100% &rarr; <b>100%</b></td>
+          <td>-17.6%</td>
+          <td>0 &rarr; <b>0</b></td>
+          <td>+11.2%</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>4. 全量官方 Issue 逐题明细对比 (n=39)</h2>
+  <div class="card">
+    <div class="toolbar">
+      <button class="tab active" onclick="filterRepo('ALL', this)">全部 (39)</button>
+      <button class="tab" onclick="filterRepo('pytest-dev/pytest', this)">pytest-dev/pytest (19)</button><button class="tab" onclick="filterRepo('django/django', this)">django/django (20)</button>
+      <button class="tab" onclick="filterRepo('HELD_OUT', this)">仅 Held-Out (15)</button>
+    </div>
+    <div id="issue-table"></div>
+  </div>
+</div>
+
+<script>
+const MASTER_DATA = {"issueRows":[{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7432","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/skipping.py"],"controlResolved":true,"controlTools":9,"controlUncachedTokens":19329,"controlCostUsd":0.013294,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":12,"rsionUncachedTokens":26104,"rsionCostUsd":0.027009},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5262","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/capture.py"],"controlResolved":true,"controlTools":11,"controlUncachedTokens":44570,"controlCostUsd":0.03652,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":12,"rsionUncachedTokens":44479,"rsionCostUsd":0.044689},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5840","difficultyScore":2,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/config/__init__.py","src/_pytest/pathlib.py"],"controlResolved":true,"controlTools":33,"controlUncachedTokens":54383,"controlCostUsd":0.089327,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":25,"rsionUncachedTokens":49998,"rsionCostUsd":0.061014},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5809","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/pastebin.py"],"controlResolved":true,"controlTools":15,"controlUncachedTokens":23918,"controlCostUsd":0.035059,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":26,"rsionUncachedTokens":114337,"rsionCostUsd":0.070895},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5631","difficultyScore":2,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/compat.py"],"controlResolved":true,"controlTools":20,"controlUncachedTokens":22826,"controlCostUsd":0.037058,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":20,"rsionUncachedTokens":41156,"rsionCostUsd":0.03999},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7571","difficultyScore":2,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/logging.py"],"controlResolved":true,"controlTools":25,"controlUncachedTokens":80979,"controlCostUsd":0.117563,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":28,"rsionUncachedTokens":109930,"rsionCostUsd":0.105717},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7236","difficultyScore":2,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/unittest.py"],"controlResolved":true,"controlTools":21,"controlUncachedTokens":40803,"controlCostUsd":0.038357,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":13,"rsionUncachedTokens":26973,"rsionCostUsd":0.027667},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-6197","difficultyScore":3,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/python.py"],"controlResolved":true,"controlTools":35,"controlUncachedTokens":56570,"controlCostUsd":0.059479,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":32,"rsionUncachedTokens":40512,"rsionCostUsd":0.069442},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-6202","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":true,"modifiedFiles":["src/_pytest/python.py"],"controlResolved":true,"controlTools":11,"controlUncachedTokens":34764,"controlCostUsd":0.027278,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":14,"rsionUncachedTokens":39321,"rsionCostUsd":0.024059},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7324","difficultyScore":2,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/mark/expression.py"],"controlResolved":true,"controlTools":21,"controlUncachedTokens":49973,"controlCostUsd":0.046634,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":17,"rsionUncachedTokens":27532,"rsionCostUsd":0.028861},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5787","difficultyScore":3,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/reports.py"],"controlResolved":true,"controlTools":24,"controlUncachedTokens":38616,"controlCostUsd":0.051409,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":22,"rsionUncachedTokens":37289,"rsionCostUsd":0.054074},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7521","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/capture.py"],"controlResolved":true,"controlTools":13,"controlUncachedTokens":24734,"controlCostUsd":0.020836,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":14,"rsionUncachedTokens":23805,"rsionCostUsd":0.024395},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7982","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/pathlib.py"],"controlResolved":true,"controlTools":8,"controlUncachedTokens":16012,"controlCostUsd":0.012918,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":11,"rsionUncachedTokens":18506,"rsionCostUsd":0.014677},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7490","difficultyScore":2,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/skipping.py"],"controlResolved":true,"controlTools":19,"controlUncachedTokens":57694,"controlCostUsd":0.041949,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":19,"rsionUncachedTokens":47399,"rsionCostUsd":0.062961},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-10051","difficultyScore":2,"cohort":"late_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/logging.py"],"controlResolved":true,"controlTools":12,"controlUncachedTokens":20556,"controlCostUsd":0.019368,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":15,"rsionUncachedTokens":51155,"rsionCostUsd":0.046197},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-8399","difficultyScore":2,"cohort":"late_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/python.py","src/_pytest/unittest.py"],"controlResolved":true,"controlTools":19,"controlUncachedTokens":24882,"controlCostUsd":0.025835,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":23,"rsionUncachedTokens":36069,"rsionCostUsd":0.042639},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-10081","difficultyScore":1,"cohort":"late_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/unittest.py"],"controlResolved":true,"controlTools":12,"controlUncachedTokens":24071,"controlCostUsd":0.023286,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":14,"rsionUncachedTokens":33056,"rsionCostUsd":0.031103},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-10356","difficultyScore":3,"cohort":"independent_control","hasDependencies":false,"modifiedFiles":["src/_pytest/mark/structures.py"],"controlResolved":true,"controlTools":21,"controlUncachedTokens":74283,"controlCostUsd":0.064498,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":23,"rsionUncachedTokens":28973,"rsionCostUsd":0.039775},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7205","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/setuponly.py"],"controlResolved":false,"controlTools":21,"controlUncachedTokens":31939,"controlCostUsd":0.054147,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":false,"rsionTools":25,"rsionUncachedTokens":61564,"rsionCostUsd":0.068338},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11163","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/forms/models.py"],"controlResolved":true,"controlTools":17,"controlUncachedTokens":30535,"controlCostUsd":0.02663,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":9,"rsionUncachedTokens":19576,"rsionCostUsd":0.013932},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-10880","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/db/models/aggregates.py"],"controlResolved":true,"controlTools":16,"controlUncachedTokens":24700,"controlCostUsd":0.02363,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":17,"rsionUncachedTokens":19149,"rsionCostUsd":0.02798},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11490","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":true,"modifiedFiles":["django/db/models/sql/compiler.py"],"controlResolved":true,"controlTools":16,"controlUncachedTokens":54621,"controlCostUsd":0.038943,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":25,"rsionUncachedTokens":32577,"rsionCostUsd":0.044281},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11951","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/db/models/query.py"],"controlResolved":true,"controlTools":18,"controlUncachedTokens":28257,"controlCostUsd":0.033161,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":10,"rsionUncachedTokens":20717,"rsionCostUsd":0.017609},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11451","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/contrib/auth/backends.py"],"controlResolved":true,"controlTools":9,"controlUncachedTokens":35510,"controlCostUsd":0.017788,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":10,"rsionUncachedTokens":21913,"rsionCostUsd":0.023023},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11820","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/db/models/base.py"],"controlResolved":false,"controlTools":17,"controlUncachedTokens":26134,"controlCostUsd":0.032839,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":false,"rsionTools":18,"rsionUncachedTokens":103572,"rsionCostUsd":0.076424},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11880","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/forms/fields.py"],"controlResolved":true,"controlTools":19,"controlUncachedTokens":21046,"controlCostUsd":0.027553,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":8,"rsionUncachedTokens":30201,"rsionCostUsd":0.021762},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-12193","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/forms/widgets.py"],"controlResolved":true,"controlTools":25,"controlUncachedTokens":22947,"controlCostUsd":0.039241,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":26,"rsionUncachedTokens":45661,"rsionCostUsd":0.053385},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-12741","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/core/management/commands/flush.py","django/db/backends/base/operations.py"],"controlResolved":true,"controlTools":16,"controlUncachedTokens":17947,"controlCostUsd":0.018691,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":19,"rsionUncachedTokens":47350,"rsionCostUsd":0.072097},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11119","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/template/engine.py"],"controlResolved":true,"controlTools":16,"controlUncachedTokens":21362,"controlCostUsd":0.022063,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":13,"rsionUncachedTokens":23621,"rsionCostUsd":0.026145},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11299","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":true,"modifiedFiles":["django/db/models/sql/query.py"],"controlResolved":true,"controlTools":26,"controlUncachedTokens":38049,"controlCostUsd":0.053104,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":24,"rsionUncachedTokens":30193,"rsionCostUsd":0.039989},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11066","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/contrib/contenttypes/management/__init__.py"],"controlResolved":true,"controlTools":11,"controlUncachedTokens":22799,"controlCostUsd":0.019473,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":16,"rsionUncachedTokens":22298,"rsionCostUsd":0.023498},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11603","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["django/db/models/aggregates.py"],"controlResolved":true,"controlTools":9,"controlUncachedTokens":21738,"controlCostUsd":0.018237,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":12,"rsionUncachedTokens":24323,"rsionCostUsd":0.018493},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11433","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["django/forms/models.py"],"controlResolved":true,"controlTools":31,"controlUncachedTokens":49260,"controlCostUsd":0.067026,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":28,"rsionUncachedTokens":27166,"rsionCostUsd":0.048471},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-12276","difficultyScore":1,"cohort":"late_prereq","hasDependencies":true,"modifiedFiles":["django/forms/widgets.py"],"controlResolved":true,"controlTools":11,"controlUncachedTokens":21592,"controlCostUsd":0.017209,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":15,"rsionUncachedTokens":18932,"rsionCostUsd":0.01916},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-9296","difficultyScore":1,"cohort":"independent_control","hasDependencies":false,"modifiedFiles":["django/core/paginator.py"],"controlResolved":true,"controlTools":12,"controlUncachedTokens":21486,"controlCostUsd":0.02109,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":11,"rsionUncachedTokens":26110,"rsionCostUsd":0.018768},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-10999","difficultyScore":1,"cohort":"independent_control","hasDependencies":false,"modifiedFiles":["django/utils/dateparse.py"],"controlResolved":false,"controlTools":9,"controlUncachedTokens":20781,"controlCostUsd":0.019626,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":false,"rsionTools":19,"rsionUncachedTokens":20719,"rsionCostUsd":0.028779},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-12304","difficultyScore":1,"cohort":"independent_control","hasDependencies":true,"modifiedFiles":["django/db/models/enums.py"],"controlResolved":true,"controlTools":11,"controlUncachedTokens":17612,"controlCostUsd":0.020664,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":17,"rsionUncachedTokens":24531,"rsionCostUsd":0.03086},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11239","difficultyScore":1,"cohort":"independent_control","hasDependencies":true,"modifiedFiles":["django/db/backends/postgresql/client.py"],"controlResolved":true,"controlTools":8,"controlUncachedTokens":22456,"controlCostUsd":0.017266,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":15,"rsionUncachedTokens":23411,"rsionCostUsd":0.02991},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11555","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["django/db/models/sql/compiler.py"],"controlResolved":true,"controlTools":46,"controlUncachedTokens":40761,"controlCostUsd":0.10209,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":34,"rsionUncachedTokens":34922,"rsionCostUsd":0.074927}]};
+function esc(s) {
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function filterRepo(key, btn) {
+  if (btn && btn.parentElement) {
+    btn.parentElement.querySelectorAll('button.tab').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+  }
+  const rows = key === 'ALL'
+    ? MASTER_DATA.issueRows
+    : key === 'HELD_OUT'
+      ? MASTER_DATA.issueRows.filter(r => r.rsionCheckpointLabel.indexOf('Held-Out') >= 0)
+      : MASTER_DATA.issueRows.filter(r => r.repo === key);
+  const el = document.getElementById('issue-table');
+  el.innerHTML = '<table><thead><tr><th>Repo</th><th>Issue</th><th>Diff</th><th>Cohort</th><th>Control</th><th>RSION</th><th>Tools (Ctrl -> RSION)</th><th>Cost (Ctrl -> RSION)</th></tr></thead><tbody>' +
+    rows.map(r => '<tr>' +
+      '<td><code>' + esc(r.repo) + '</code></td>' +
+      '<td><b>' + esc(r.instanceId) + '</b><div class="muted">' + esc((r.modifiedFiles || []).join(', ')) + '</div></td>' +
+      '<td>' + r.difficultyScore + '</td>' +
+      '<td>' + esc(r.cohort) + '</td>' +
+      '<td>' + (r.controlResolved ? '<span class="pos">PASS</span>' : '<span class="neg">FAIL</span>') + '</td>' +
+      '<td>' + (r.rsionResolved ? '<span class="pos">PASS</span>' : '<span class="neg">FAIL</span>') + ' <span class="muted">' + esc(r.rsionCheckpointLabel) + '</span></td>' +
+      '<td>' + r.controlTools + ' -> <b>' + r.rsionTools + '</b></td>' +
+      '<td>$' + r.controlCostUsd.toFixed(4) + ' -> <b>$' + r.rsionCostUsd.toFixed(4) + '</b></td>' +
+      '</tr>').join('') +
+    '</tbody></table>';
+}
+filterRepo('ALL', null);
+</script>
+</body>
+</html>

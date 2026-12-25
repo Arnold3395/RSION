@@ -156,14 +156,23 @@ export function createRsionPiExtension(
         parameters: paramsSchema,
         async execute(_toolCallId, params) {
           try {
+            const rawSlug = params.slug.trim();
+            const normalizedSlug = rawSlug.replace(/^rsion-/i, "");
             const list = await client.listAssets({
               ...(activeProjectId ? { projectId: activeProjectId } : {}),
               type: "procedural_skill",
-              q: params.slug
+              q: normalizedSlug || rawSlug
             });
             const match =
-              list.assets.find((a) => a.slug === params.slug || a.assetId === params.slug) ??
-              list.assets[0];
+              list.assets.find(
+                (a) =>
+                  a.slug === rawSlug ||
+                  (normalizedSlug.length > 0 && a.slug === normalizedSlug) ||
+                  a.assetId === rawSlug ||
+                  (a.portableCore.kind === "procedural_skill" &&
+                    (a.portableCore.slug === rawSlug ||
+                      (normalizedSlug.length > 0 && a.portableCore.slug === normalizedSlug)))
+              ) ?? list.assets[0];
             if (!match) {
               return {
                 content: [{ type: "text", text: `Skill not found: ${params.slug}` }],
@@ -360,6 +369,22 @@ export function createRsionPiExtension(
       return undefined;
     });
 
+    function extractPiToolExitCode(event: unknown): number | undefined {
+      if (!event || typeof event !== "object") return undefined;
+      const rec = event as Record<string, unknown>;
+      for (const key of ["details", "structuredContent"] as const) {
+        const sub = rec[key];
+        if (sub && typeof sub === "object" && !Array.isArray(sub)) {
+          const subRec = sub as Record<string, unknown>;
+          const raw = subRec["exitCode"] ?? subRec["exit_code"];
+          if (typeof raw === "number" && Number.isFinite(raw)) {
+            return raw;
+          }
+        }
+      }
+      return undefined;
+    }
+
     // 5. tool_result: ObservationFilter + PostFailureRescue, ALWAYS clearing structuredContent: undefined when content is rewritten!
     pi.on("tool_result", async (event, ctx): Promise<PiToolResultEventResult | undefined> => {
       const sid = getSessionId(ctx);
@@ -367,6 +392,8 @@ export function createRsionPiExtension(
       const rawText = extractTextFromContent(event.content);
       const safeParams = redactObject(toRecord(event.input), { workspaceRoot: ctx.cwd });
       const safeOutput = redactText(rawText, { workspaceRoot: ctx.cwd });
+      const exitCode = extractPiToolExitCode(event);
+      const status = event.isError || (exitCode !== undefined && exitCode !== 0) ? "error" : "ok";
 
       const res = await client.postAction({
         sessionId: sid,
@@ -375,7 +402,8 @@ export function createRsionPiExtension(
         actionCategory,
         hostToolName: event.toolName,
         params: safeParams,
-        status: event.isError ? "error" : "ok",
+        status,
+        ...(exitCode !== undefined ? { exitCode } : {}),
         outputText: safeOutput,
         scopeInput: buildScopeInput(ctx),
         hostId: "pi"

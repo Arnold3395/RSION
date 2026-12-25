@@ -6,6 +6,7 @@ import {
   MetaReviewWireSchema,
   PinPatchWireSchema,
   PlaybookDeltaWireSchema,
+  ReflectionPlanWireSchema,
   RubricCriticWireSchema,
   SkillWireSchema,
   type CloudTierConfig
@@ -16,6 +17,7 @@ import {
   CloudRouter,
   InMemoryCostLedger,
   UnredactedSecretError,
+  coerceJsonStringifiedContainers,
   sanitizeUrlForLogs
 } from "./index.js";
 
@@ -28,8 +30,11 @@ interface CapturedRequest {
 
 const activeServers: http.Server[] = [];
 
-// WHATWG Fetch / undici rejects certain ephemeral ports (e.g. 6566 SANE, 6665-6669 IRC, 10080)
-const FETCH_BLOCKED_PORTS = new Set([6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
+// WHATWG Fetch / undici rejects certain ephemeral ports (e.g. 4045, 5060-5061, 6000, 6566, 6665-6669, 6679, 6697, 10080)
+const FETCH_BLOCKED_PORTS = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
+  6679, 6697, 10080
+]);
 
 async function startMockHttpServer(
   handler: (
@@ -409,7 +414,7 @@ describe("@rsion/cloud-router wire-level HTTP providers", () => {
 });
 
 describe("@rsion/cloud-router MockCloudProvider, redaction, and race-free budget breaker", () => {
-  it("synthesizes schema-valid outputs for all 7 cloud operations via MockCloudProvider", async () => {
+  it("synthesizes schema-valid outputs for all 8 cloud operations via MockCloudProvider", async () => {
     const router = new CloudRouter({
       tier1: makeMockTier(),
       tier2: makeMockTier(),
@@ -420,8 +425,10 @@ describe("@rsion/cloud-router MockCloudProvider, redaction, and race-free budget
     const prompt = [
       "<action_category>shell</action_category>",
       "<error_signature>shell:abcd1234abcd1234</error_signature>",
+      "<failed_command>vitest run</failed_command>",
       "<verified_fix>Run pnpm build before running tests</verified_fix>",
       "<suggested_command>pnpm build && pnpm test</suggested_command>",
+      "<noisy_command>npm run diagnose</noisy_command>",
       "<failing_step>step_execute</failing_step>"
     ].join("\n");
 
@@ -430,6 +437,7 @@ describe("@rsion/cloud-router MockCloudProvider, redaction, and race-free budget
       { op: "distill_skill" as const, schema: SkillWireSchema },
       { op: "curate_playbook" as const, schema: PlaybookDeltaWireSchema },
       { op: "synthesize_filter" as const, schema: FilterPluginWireSchema },
+      { op: "reflect_plan" as const, schema: ReflectionPlanWireSchema },
       { op: "pin_patch" as const, schema: PinPatchWireSchema },
       { op: "rubric_critic" as const, schema: RubricCriticWireSchema },
       { op: "meta_review" as const, schema: MetaReviewWireSchema }
@@ -447,8 +455,50 @@ describe("@rsion/cloud-router MockCloudProvider, redaction, and race-free budget
       });
       expect(res.data).toBeTruthy();
       expect(res.usage.provider).toBe("mock");
+      if (op === "distill_skill") {
+        expect((res.data as { scriptedTool: unknown }).scriptedTool).toBeNull();
+      }
+      if (op === "reflect_plan") {
+        const plan = res.data as {
+          genes: Array<{ commandOrActionPatterns: string[]; actionMode: string }>;
+          playbookEntries: unknown[];
+          filterPlugin: unknown;
+          skillAction: string;
+        };
+        expect(plan.genes).toHaveLength(1);
+        expect(plan.genes[0]?.commandOrActionPatterns.length).toBeGreaterThan(0);
+        expect(plan.genes[0]?.actionMode).toBe("block_recommended");
+        expect(plan.playbookEntries).toHaveLength(1);
+        expect(plan.filterPlugin).toBeTruthy();
+        expect(plan.skillAction).toBe("create");
+      }
     }
-    expect(router.getMockProvider().invocations).toHaveLength(7);
+    expect(router.getMockProvider().invocations).toHaveLength(8);
+    expect(router.getMockProvider().hasForcedOutput("distill_gene")).toBe(false);
+
+    // Distinct errors and corrections derive distinct deterministic slugs without colliding
+    const planA = await router.invokeStructured({
+      tier: "tier1",
+      operation: "reflect_plan",
+      projectId: "proj-slugs",
+      systemPrompt: "sys",
+      userPrompt:
+        "<action_category>shell</action_category>\n<error_signature>shell:1111111111111111</error_signature>\n<need_gene>true</need_gene>\n<need_playbook>true</need_playbook>\n<need_filter>false</need_filter>\n<need_skill>false</need_skill>",
+      wireSchema: ReflectionPlanWireSchema,
+      schemaName: "rsion_reflect_plan"
+    });
+    const planB = await router.invokeStructured({
+      tier: "tier1",
+      operation: "reflect_plan",
+      projectId: "proj-slugs",
+      systemPrompt: "sys",
+      userPrompt:
+        "<action_category>sql</action_category>\n<error_signature>sql:2222222222222222</error_signature>\n<need_gene>true</need_gene>\n<need_playbook>true</need_playbook>\n<need_filter>false</need_filter>\n<need_skill>false</need_skill>",
+      wireSchema: ReflectionPlanWireSchema,
+      schemaName: "rsion_reflect_plan"
+    });
+    expect(planA.data.genes[0]?.slug).not.toBe(planB.data.genes[0]?.slug);
+    expect(planA.data.playbookEntries[0]?.slug).not.toBe(planB.data.playbookEntries[0]?.slug);
   });
 
   it("enforces defense-in-depth redaction BEFORE outbound call and blocks surviving secrets", async () => {
@@ -605,5 +655,97 @@ describe("@rsion/cloud-router MockCloudProvider, redaction, and race-free budget
       expect(outcome.reason).toBe("budget_exceeded");
       expect((outcome.error as BudgetExceededError).scope).toBe("monthly");
     }
+  });
+
+  it("coerces JSON-stringified containers and literal 'null' on Anthropic tool_use fallback without extra repair calls", async () => {
+    const sampleSteps = [
+      {
+        stepId: "step_build",
+        order: 1,
+        title: "Build",
+        instruction: "Run pnpm build before test",
+        expectedCheck: "dist built",
+        matchHints: ["pnpm build"],
+        required: true
+      },
+      {
+        stepId: "step_verify",
+        order: 2,
+        title: "Verify",
+        instruction: "Run npm run diagnose",
+        expectedCheck: "DIAGNOSTICS_OK",
+        matchHints: ["diagnose"],
+        required: true
+      }
+    ];
+
+    const coerced = coerceJsonStringifiedContainers({
+      name: "Handler Build Flow",
+      steps: JSON.stringify(sampleSteps),
+      scriptedTool: "null",
+      brokenJsonString: "{not-json}"
+    }) as Record<string, unknown>;
+    expect(Array.isArray(coerced["steps"])).toBe(true);
+    expect(coerced["scriptedTool"]).toBeNull();
+    expect(coerced["brokenJsonString"]).toBe("{not-json}");
+
+    const { baseUrl, captured } = await startMockHttpServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          content: [
+            {
+              type: "tool_use",
+              name: "rsion_distill_skill",
+              input: {
+                name: "Handler Build Flow",
+                slug: "handler-build-flow",
+                nicheDomainTag: "handlers",
+                description: "Build packages and verify diagnostics cleanly",
+                whenToUse: JSON.stringify(["When modifying src/handlers"]),
+                preconditions: JSON.stringify([]),
+                steps: JSON.stringify(sampleSteps),
+                antiPatterns: JSON.stringify(["Skipping build"]),
+                verificationChecklist: JSON.stringify(["DIAGNOSTICS_OK"]),
+                scriptedTool: "null",
+                confidence: 0.91
+              }
+            }
+          ],
+          usage: { input_tokens: 400, cache_read_input_tokens: 0, output_tokens: 180 }
+        })
+      );
+    });
+
+    const router = new CloudRouter({
+      tier1: makeMockTier(),
+      tier2: makeMockTier({
+        provider: "anthropic",
+        model: "claude-haiku-5-5",
+        apiKeyEnv: "TEST_ANTHROPIC_KEY",
+        baseUrl,
+        pricePer1MInputUsd: 1.0,
+        pricePer1MOutputUsd: 5.0
+      }),
+      dailyUsdCap: 1.0,
+      monthlyUsdCap: 10.0,
+      apiKeyResolver: () => "sk-ant-test-key"
+    });
+
+    const res = await router.invokeStructured({
+      tier: "tier2",
+      operation: "distill_skill",
+      projectId: "git:github.com/org/coerce-test",
+      systemPrompt: "Distill skill.",
+      userPrompt: "Episode trace",
+      wireSchema: SkillWireSchema,
+      schemaName: "rsion_distill_skill"
+    });
+
+    expect(res.data.slug).toBe("handler-build-flow");
+    expect(res.data.steps).toHaveLength(2);
+    expect(res.data.scriptedTool).toBeNull();
+    // Repaired on first attempt via fallback coercion -> zero extra LLM repair calls!
+    expect(captured).toHaveLength(1);
   });
 });

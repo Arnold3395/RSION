@@ -1,8 +1,9 @@
 import type { CloudRouter } from "@rsion/cloud-router";
-import { isCloudReflectionAllowed } from "@rsion/security";
+import { isCloudReflectionAllowed, validateSafeRegex } from "@rsion/security";
 import type { RsionStore } from "@rsion/storage";
 import type {
   AdmissionReport,
+  CanonicalEvent,
   CoverageStepRecord,
   DualLayerAsset,
   ExternalOutcomeEvent,
@@ -14,16 +15,117 @@ import {
   type VerifierContext,
   type VerifierRegistry
 } from "@rsion/verifiers";
-import { evaluateAdmissionGates } from "./admission.js";
+import {
+  evaluateAdmissionGates,
+  hasGenePatternMatchingOkActionInProject
+} from "./admission.js";
 import {
   curatePlaybookDeltas,
   distillContrastiveSkill,
   distillStrategyGene,
+  planEpisodeReflection,
   synthesizeObservationFilter,
   type HostOverlayUpdate
 } from "./distillers.js";
 import { analyzeEpisodeFriction, selectReflectionTier } from "./friction.js";
-import { patchSkillFromCoverage, recordOutcomeAndTransition } from "./plasticity.js";
+import {
+  checkAndMarkDrift,
+  patchSkillFromCoverage,
+  recordOutcomeAndTransition
+} from "./plasticity.js";
+
+const PLAYBOOK_OVERLAP_STOPWORDS = new Set([
+  "src",
+  "lib",
+  "app",
+  "dist",
+  "test",
+  "tests",
+  "testing",
+  "pytest",
+  "py",
+  "ts",
+  "js",
+  "mjs",
+  "json",
+  "yaml",
+  "toml",
+  "owns",
+  "with",
+  "from",
+  "this",
+  "that",
+  "when",
+  "into",
+  "only",
+  "must",
+  "should",
+  "always",
+  "never",
+  "avoid",
+  "verify",
+  "verified",
+  "check",
+  "checks",
+  "behavior",
+  "related",
+  "regression",
+  "coverage",
+  "invariant",
+  "module",
+  "files",
+  "file",
+  "testbed",
+  "location",
+  "report",
+  "use",
+  "run",
+  "via"
+]);
+
+function hasPlaybookEpisodeOverlap(
+  asset: DualLayerAsset,
+  events: readonly CanonicalEvent[]
+): boolean {
+  if (asset.portableCore.kind !== "playbook_delta") return true;
+  const statement = `${asset.slug} ${asset.portableCore.statement}`.toLowerCase();
+
+  // Prefer concrete file/path anchors (e.g. `capture.py`, `src/_pytest/skipping.py`) when present
+  const pathMatches = statement.match(/[a-z0-9_.-]+\.(?:py|tsx?|jsx?|mjs|cjs|rs|go)\b/g) ?? [];
+  const tokens = new Set<string>();
+  for (const pm of pathMatches) {
+    const base = pm.split("/").pop() ?? pm;
+    tokens.add(base);
+    const stem = base.replace(/\.[a-z0-9]+$/, "");
+    if (stem.length >= 4 && !PLAYBOOK_OVERLAP_STOPWORDS.has(stem)) {
+      tokens.add(stem);
+    }
+  }
+  if (tokens.size === 0) {
+    for (const w of statement.match(/[a-z0-9_]{4,}/g) ?? []) {
+      if (!PLAYBOOK_OVERLAP_STOPWORDS.has(w)) {
+        tokens.add(w);
+      }
+    }
+  }
+  if (tokens.size === 0) return false;
+
+  const epChunks: string[] = [];
+  for (const ev of events) {
+    if (ev.type === "UserIntentOrSteering") {
+      epChunks.push(ev.textRedacted.toLowerCase());
+    } else if (ev.type === "AgentAction") {
+      epChunks.push(JSON.stringify(ev.paramsRedacted).toLowerCase());
+    }
+  }
+  const epCorpus = epChunks.join("\n");
+  for (const tok of tokens) {
+    if (epCorpus.includes(tok)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export interface ConsolidationResult {
   readonly episodeId: string;
@@ -38,6 +140,7 @@ export interface ConsolidationResult {
   readonly finalOutcome: ExternalOutcomeEvent;
   readonly admittedAssetIds: string[];
   readonly evictedAssetIds: string[];
+  readonly prunedAssetIds?: string[];
   readonly rejectedReports: AdmissionReport[];
   readonly totalCostUsd: number;
   /** Signals main HTTP thread to invalidate `ProjectHotIndex` for `projectId`. */
@@ -54,8 +157,325 @@ export interface ConsolidationRunnerOptions {
   syncMirror?: boolean;
 }
 
+const SKILL_DEDUP_STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "this",
+  "that",
+  "from",
+  "into",
+  "then",
+  "when",
+  "are",
+  "all",
+  "new",
+  "use",
+  "run",
+  "workflow",
+  "skill"
+]);
+
+const GENERIC_NICHE_BUCKETS = new Set([
+  "skill:build_test",
+  "skill:build-test",
+  "skill:shell",
+  "skill:general",
+  "skill:workflow",
+  "skill:cli",
+  "skill:default",
+  "skill:other"
+]);
+
+const KNOWN_SUBSYSTEM_TOKENS = new Set([
+  "handler",
+  "handlers",
+  "exporter",
+  "exporters",
+  "importer",
+  "importers",
+  "diagnostic",
+  "diagnostics",
+  "migration",
+  "migrations",
+  "webhook",
+  "webhooks",
+  "scheduler",
+  "compaction",
+  "auth",
+  "billing",
+  "checkout",
+  "telemetry",
+  "observability",
+  "ingestion",
+  "manifest",
+  "plugin",
+  "plugins",
+  "worker",
+  "workers",
+  "adapter",
+  "adapters",
+  "retriever",
+  "plasticity",
+  "route",
+  "routes",
+  "controller",
+  "controllers",
+  "middleware",
+  "serializer",
+  "serializers",
+  "validator",
+  "validators"
+]);
+
+function normalizeSubsystemToken(raw: string): string {
+  const lower = raw.toLowerCase().trim();
+  if (lower.endsWith("ies") && lower.length > 4) {
+    return `${lower.slice(0, -3)}y`;
+  }
+  if (lower.endsWith("s") && lower.length > 4 && !lower.endsWith("ss")) {
+    return lower.slice(0, -1);
+  }
+  return lower;
+}
+
+function extractSubsystemAnchors(asset: DualLayerAsset): Set<string> {
+  const anchors = new Set<string>();
+  const texts: string[] = [asset.slug];
+  if (asset.portableCore.kind === "procedural_skill") {
+    texts.push(
+      asset.portableCore.name,
+      asset.portableCore.description,
+      ...asset.portableCore.whenToUse,
+      ...asset.portableCore.steps.flatMap((s) => [s.title, s.instruction, ...s.matchHints])
+    );
+  }
+
+  for (const text of texts) {
+    // 1. Directory/path anchors like `src/handlers`, `src/exporters/csv.mjs`, `packages/core`
+    for (const m of text.matchAll(/(?:^|[\s`"'(])([a-z0-9_.-]+(?:\/[a-z0-9_.-]+)+)/gi)) {
+      const full = m[1]!.toLowerCase().replace(/^\/+|\/+$/g, "");
+      const parts = full.split("/").filter(Boolean);
+      // Drop leaf filename if it has an extension
+      const dirParts =
+        parts.length >= 2 && /\.[a-z0-9]{1,6}$/i.test(parts[parts.length - 1]!)
+          ? parts.slice(0, -1)
+          : parts;
+      if (dirParts.length >= 2) {
+        anchors.add(`path:${dirParts.slice(0, 2).join("/")}`);
+        const leaf = dirParts[dirParts.length - 1]!;
+        if (leaf !== "src" && leaf !== "lib" && leaf !== "app" && leaf !== "dist") {
+          anchors.add(`sub:${normalizeSubsystemToken(leaf)}`);
+        }
+      } else if (dirParts.length === 1 && dirParts[0] !== "src" && dirParts[0] !== "dist") {
+        anchors.add(`sub:${normalizeSubsystemToken(dirParts[0]!)}`);
+      }
+    }
+
+    // 2. Explicit known subsystem keywords
+    const words = text.toLowerCase().match(/[a-z0-9_]+/g);
+    if (words) {
+      for (const w of words) {
+        if (KNOWN_SUBSYSTEM_TOKENS.has(w)) {
+          anchors.add(`sub:${normalizeSubsystemToken(w)}`);
+        }
+      }
+    }
+  }
+
+  // 3. Specific non-generic nicheBucket tag
+  const nicheLower = asset.nicheBucket.toLowerCase();
+  if (nicheLower.startsWith("skill:") && !GENERIC_NICHE_BUCKETS.has(nicheLower)) {
+    const tag = nicheLower.slice("skill:".length);
+    if (tag.length >= 3) {
+      anchors.add(`niche:${normalizeSubsystemToken(tag)}`);
+    }
+  }
+
+  return anchors;
+}
+
+function hasSubsystemConflict(candAnchors: Set<string>, existAnchors: Set<string>): boolean {
+  if (candAnchors.size === 0 || existAnchors.size === 0) return false;
+  for (const a of candAnchors) {
+    if (existAnchors.has(a)) return false;
+  }
+  return true;
+}
+
+function extractSkillKeywords(asset: DualLayerAsset): Set<string> {
+  const tokens = new Set<string>();
+  const addText = (text: string | undefined) => {
+    if (!text) return;
+    const matches = text.toLowerCase().match(/[a-z0-9]+/g);
+    if (!matches) return;
+    for (const w of matches) {
+      if (w.length >= 3 && !SKILL_DEDUP_STOPWORDS.has(w)) {
+        tokens.add(w);
+      }
+    }
+  };
+  addText(asset.slug);
+  if (asset.portableCore.kind === "procedural_skill") {
+    addText(asset.portableCore.name);
+    addText(asset.portableCore.description);
+    for (const u of asset.portableCore.whenToUse) addText(u);
+    for (const s of asset.portableCore.steps) addText(s.title);
+  }
+  return tokens;
+}
+
+function findSemanticallySimilarSkill(
+  candidate: DualLayerAsset,
+  existingSkills: readonly DualLayerAsset[]
+): DualLayerAsset | undefined {
+  if (candidate.portableCore.kind !== "procedural_skill") return undefined;
+  const candTokens = extractSkillKeywords(candidate);
+  if (candTokens.size === 0) return undefined;
+  const candAnchors = extractSubsystemAnchors(candidate);
+
+  let bestMatch: DualLayerAsset | undefined;
+  let bestScore = 0;
+
+  for (const existing of existingSkills) {
+    if (
+      existing.status === "archived" ||
+      existing.assetType !== "procedural_skill" ||
+      existing.policyKey.authContext !== candidate.policyKey.authContext ||
+      existing.policyKey.sensitivityTier !== candidate.policyKey.sensitivityTier
+    ) {
+      continue;
+    }
+
+    const existAnchors = extractSubsystemAnchors(existing);
+    if (hasSubsystemConflict(candAnchors, existAnchors)) {
+      continue;
+    }
+
+    const existTokens = extractSkillKeywords(existing);
+    if (existTokens.size === 0) continue;
+
+    let intersection = 0;
+    for (const t of candTokens) {
+      if (existTokens.has(t)) intersection++;
+    }
+    if (intersection === 0) continue;
+
+    const union = candTokens.size + existTokens.size - intersection;
+    const jaccard = union > 0 ? intersection / union : 0;
+    const overlap = intersection / Math.min(candTokens.size, existTokens.size);
+    if (jaccard >= 0.45 || (overlap >= 0.65 && intersection >= 5)) {
+      const score = Math.max(jaccard, overlap * 0.9);
+      if (score > bestScore) {
+        bestScore = score;
+        bestMatch = existing;
+      }
+    }
+  }
+  return bestMatch;
+}
+
+const BASELINE_SUBSYSTEM_RULES: readonly {
+  bucket: "handlers" | "exporters" | "diagnostics";
+  pattern: RegExp;
+}[] = [
+  { bucket: "handlers", pattern: /(?:^|[^a-z])handlers?(?:[^a-z]|$)/i },
+  { bucket: "exporters", pattern: /(?:^|[^a-z])exporters?(?:[^a-z]|$)/i },
+  { bucket: "diagnostics", pattern: /(?:^|[^a-z])(?:diagnostics?|diagnose|diagnosing|diag)(?:[^a-z]|$)/i }
+];
+
+function deriveCodeCliSubBucket(events: readonly CanonicalEvent[]): string {
+  const weights: Record<"handlers" | "exporters" | "diagnostics", number> = {
+    handlers: 0,
+    exporters: 0,
+    diagnostics: 0
+  };
+  for (const ev of events) {
+    let text = "";
+    let weight = 0;
+    if (ev.type === "UserIntentOrSteering") {
+      text = ev.textRedacted;
+      weight = 3;
+    } else if (ev.type === "AgentAction") {
+      text = `${ev.canonicalAction} ${JSON.stringify(ev.paramsRedacted)}`;
+      weight =
+        ev.actionCategory === "file_write" || ev.actionCategory === "file_read" ? 3 : 2;
+    } else {
+      continue;
+    }
+    for (const rule of BASELINE_SUBSYSTEM_RULES) {
+      if (rule.pattern.test(text)) {
+        weights[rule.bucket] += weight;
+      }
+    }
+  }
+  let bestSub: "handlers" | "exporters" | "diagnostics" | "general" = "general";
+  let bestScore = 0;
+  for (const rule of BASELINE_SUBSYSTEM_RULES) {
+    const score = weights[rule.bucket];
+    if (score > bestScore) {
+      bestScore = score;
+      bestSub = rule.bucket;
+    }
+  }
+  return `code_cli:${bestSub}`;
+}
+
+export function deriveEpisodeBaselineBucket(events: readonly CanonicalEvent[]): string {
+  const counts = new Map<string, number>();
+  for (const ev of events) {
+    if (ev.type !== "AgentAction") continue;
+    let bucket = "general";
+    if (
+      ev.actionCategory === "shell" ||
+      ev.actionCategory === "file_write" ||
+      ev.actionCategory === "file_read"
+    ) {
+      bucket = "code_cli";
+    } else if (
+      ev.actionCategory === "http_api" ||
+      ev.actionCategory === "sql" ||
+      ev.actionCategory === "mcp_tool"
+    ) {
+      bucket = "api_sql";
+    } else if (ev.actionCategory === "browser_gui") {
+      bucket = "browser_gui";
+    }
+    counts.set(bucket, (counts.get(bucket) ?? 0) + (ev.actionCategory === "file_read" ? 1 : 2));
+  }
+  let bestBucket = "general";
+  let bestWeight = 0;
+  for (const [bucket, weight] of counts.entries()) {
+    if (weight > bestWeight) {
+      bestWeight = weight;
+      bestBucket = bucket;
+    }
+  }
+  return bestBucket === "code_cli" ? deriveCodeCliSubBucket(events) : bestBucket;
+}
+
+function summarizeEpisodeUsage(
+  events: readonly CanonicalEvent[],
+  persistedRawTokens: number
+): { toolCalls: number; episodeRawTokens: number } {
+  let toolCalls = 0;
+  let eventRawTokens = 0;
+  for (const ev of events) {
+    if (ev.type === "AgentAction") {
+      toolCalls++;
+    } else if (ev.type === "EnvironmentObservation") {
+      eventRawTokens += ev.rawTokenCount;
+    }
+  }
+  return {
+    toolCalls,
+    episodeRawTokens: Math.max(persistedRawTokens, eventRawTokens)
+  };
+}
+
 /**
- * Worker-thread-friendly async sleep consolidation orchestrator (TECH_SPEC §9 & §10.3, #7 #2):
+ * Worker-thread-friendly async sleep consolidation orchestrator (TECH_SPEC §9 & §10.3):
  * - All Verifier, CloudRouter HTTP, and `~/.rsion/` mirror file I/O execute strictly OUTSIDE SQLite transactions.
  * - Each database mutation commits in a short `<25ms` `BEGIN IMMEDIATE` chunk via `RsionStore`.
  * - Respects Tier 0 $0 skip, `allowCloudForRestricted: false`, USD circuit breaker, and all 5 PRD Admission Gates.
@@ -84,7 +504,21 @@ export class ConsolidationRunner {
     }
     const project = this.store.getProject(episode.projectId);
     const events = this.store.getEpisodeEvents(episodeId);
-    const driftAnchors = project?.driftAnchors ?? {};
+    const driftAnchors: Record<string, string> = { ...(project?.driftAnchors ?? {}) };
+    if (episode.backboneModel) {
+      driftAnchors["model:backbone"] = episode.backboneModel;
+    } else {
+      delete driftAnchors["model:backbone"];
+    }
+
+    let driftMutated = false;
+    const hasEnvAnchors = Object.keys(driftAnchors).some((k) => !k.startsWith("model:"));
+    if (hasEnvAnchors) {
+      const driftSweep = checkAndMarkDrift(this.store, episode.projectId, driftAnchors);
+      if (driftSweep.markedSuspectIds.length > 0) {
+        driftMutated = true;
+      }
+    }
 
     const bundle: EpisodeBundle = {
       episodeId: episode.episodeId,
@@ -93,7 +527,8 @@ export class ConsolidationRunner {
       hostId: episode.hostId,
       scope: {
         projectId: episode.projectId,
-        resolverType: (project?.resolverType as EpisodeBundle["scope"]["resolverType"]) ?? "session_cluster",
+        resolverType:
+          (project?.resolverType as EpisodeBundle["scope"]["resolverType"]) ?? "session_cluster",
         workspaceRoot: project?.workspaceRoot,
         subScope: project?.subScope,
         driftAnchors
@@ -114,38 +549,170 @@ export class ConsolidationRunner {
       ...this.verifierContext
     });
 
-    // Persist verified outcomes in short transactions
     const existingOutcomes = this.store.getExternalOutcomes(episodeId);
     const allOutcomes: ExternalOutcomeEvent[] = [...existingOutcomes];
     for (const out of verifyRes.outcomes) {
-      this.store.recordExternalOutcome(episode.projectId, episodeId, out);
+      this.store.recordExternalOutcome(episode.projectId, episodeId, out, {
+        updateEpisode: false
+      });
       allOutcomes.push(out);
     }
     if (verifyRes.outcomes.length === 0) {
-      this.store.recordExternalOutcome(episode.projectId, episodeId, verifyRes.finalOutcome);
+      this.store.recordExternalOutcome(episode.projectId, episodeId, verifyRes.finalOutcome, {
+        updateEpisode: false
+      });
       allOutcomes.push(verifyRes.finalOutcome);
     }
+    this.store.setEpisodeOutcome(
+      episodeId,
+      verifyRes.finalOutcome.outcome,
+      verifyRes.finalOutcome.confidence
+    );
 
-    // 1b. RoVeRSI online rolling outcome feedback for assets injected during this episode
-    let roversiMutated = false;
+    // Collect episode usage & read moving baseline BEFORE updating it
+    const { toolCalls, episodeRawTokens } = summarizeEpisodeUsage(events, episode.rawTokens);
+    const baselineNicheBucket = deriveEpisodeBaselineBucket(events);
+    const baseline = this.store.getProjectBaseline(episode.projectId, baselineNicheBucket);
+    const updateBaselineIfSubstantive = (): void => {
+      if (toolCalls > 0 || verifyRes.finalOutcome.outcome !== "inconclusive") {
+        const failed =
+          verifyRes.finalOutcome.outcome === "verified_fail" ||
+          verifyRes.finalOutcome.outcome === "reverted";
+        this.store.updateProjectBaseline({
+          projectId: episode.projectId,
+          nicheBucket: baselineNicheBucket,
+          toolCalls,
+          rawTokens: episodeRawTokens,
+          failed
+        });
+      }
+    };
+
+    // Collect latest live skill step coverage per asset for folding + redundant-distillation check
+    const latestCoverageByAsset = new Map<string, CoverageStepRecord[]>();
+    const telemetryLayersByAsset = new Map<string, Set<"L0" | "L1" | "L2">>();
+    for (const ev of events) {
+      if (ev.type === "InterventionTelemetry") {
+        const layers = telemetryLayersByAsset.get(ev.assetId) ?? new Set();
+        layers.add(ev.layer);
+        telemetryLayersByAsset.set(ev.assetId, layers);
+        if (ev.coverageSteps && ev.coverageSteps.length > 0) {
+          latestCoverageByAsset.set(ev.assetId, [...ev.coverageSteps]);
+        }
+      }
+    }
+
+    // 1b. RoVeRSI online rolling outcome feedback + Real Observable ROI & Negative-Transfer tracking
+    let roversiMutated = driftMutated;
     if (
       verifyRes.finalOutcome.outcome === "verified_pass" ||
       verifyRes.finalOutcome.outcome === "verified_fail" ||
       verifyRes.finalOutcome.outcome === "reverted"
     ) {
       const succeeded = verifyRes.finalOutcome.outcome === "verified_pass";
-      const touchedAssets = new Set<string>();
-      for (const ev of events) {
-        if (ev.type === "InterventionTelemetry") {
-          touchedAssets.add(ev.assetId);
-        }
+      const episodeInterventions = this.store.listEpisodeInterventions(episodeId);
+      const interventionsByAsset = new Map<string, typeof episodeInterventions>();
+      const touchedAssets = new Set<string>(telemetryLayersByAsset.keys());
+
+      for (const rec of episodeInterventions) {
+        touchedAssets.add(rec.assetId);
+        const list = interventionsByAsset.get(rec.assetId) ?? [];
+        list.push(rec);
+        interventionsByAsset.set(rec.assetId, list);
       }
+
+      const isBaselineRegression =
+        succeeded &&
+        Boolean(baseline && baseline.sampleCount >= 3) &&
+        episodeRawTokens > baseline!.avgRawTokens * 2.0 &&
+        toolCalls >= baseline!.avgToolCalls + 5;
+
       for (const assetId of touchedAssets) {
+        const touchedAsset = this.store.getAsset(assetId);
+        const isProtectedUserPref =
+          succeeded &&
+          touchedAsset?.portableCore.kind === "playbook_delta" &&
+          touchedAsset.portableCore.entryKind === "user_preference";
+
+        const cov = latestCoverageByAsset.get(assetId);
+        if (cov && cov.length > 0) {
+          this.store.recordSkillCoverageRun(assetId, cov);
+          roversiMutated = true;
+        }
+
+        const recs = interventionsByAsset.get(assetId) ?? [];
+        const layers = telemetryLayersByAsset.get(assetId);
+
+        let obsTransformSaved = 0;
+        let hasObsTransform = false;
+        let hasL2RescueOrGuard = false;
+        let hasL0L1 = false;
+
+        for (const r of recs) {
+          if (r.directiveKind === "ObservationTransform") {
+            hasObsTransform = true;
+            obsTransformSaved += Math.max(0, r.tokensSaved);
+          } else if (
+            r.layer === "L2" &&
+            (r.directiveKind === "PostFailureRescue" || r.directiveKind === "PreActionGuard")
+          ) {
+            hasL2RescueOrGuard = true;
+          } else if (
+            r.layer === "L0" ||
+            r.layer === "L1" ||
+            r.directiveKind === "SkillDispatch" ||
+            r.directiveKind === "WarmStartPacket"
+          ) {
+            hasL0L1 = true;
+          }
+        }
+
+        if (recs.length === 0 && layers) {
+          if (layers.has("L2")) hasL2RescueOrGuard = true;
+          if (layers.has("L0") || layers.has("L1")) hasL0L1 = true;
+        }
+
+        const isPureValidObsFilter =
+          hasObsTransform && !hasL0L1 && !hasL2RescueOrGuard && obsTransformSaved >= 100 && succeeded;
+        const isL0Only =
+          recs.length > 0
+            ? recs.every((r) => r.layer === "L0")
+            : Boolean(layers && layers.has("L0") && !layers.has("L1") && !layers.has("L2"));
+
+        // Do not blame unrelated passively-injected L0 playbooks when another subsystem fails
+        if (
+          !succeeded &&
+          isL0Only &&
+          touchedAsset?.portableCore.kind === "playbook_delta" &&
+          !hasPlaybookEpisodeOverlap(touchedAsset, events)
+        ) {
+          continue;
+        }
+
+        const isNegativeTransfer =
+          !succeeded || (!isPureValidObsFilter && !isProtectedUserPref && isBaselineRegression);
+
+        const l2Saved = !isNegativeTransfer && hasL2RescueOrGuard && succeeded ? 350 : 0;
+        const l01Residual =
+          !isNegativeTransfer && hasL0L1 && succeeded && baseline && baseline.sampleCount >= 1
+            ? Math.max(0, Math.round(baseline.avgRawTokens - episodeRawTokens))
+            : 0;
+        const tokensSaved = obsTransformSaved + l2Saved + l01Residual;
+        const outcomeDelta = isNegativeTransfer ? -1 : 1;
+
         const tr = recordOutcomeAndTransition(this.store, assetId, {
           succeeded,
-          tokensSaved: succeeded ? 1200 : 0,
+          tokensSaved,
           currentDriftAnchors: driftAnchors
         });
+        this.store.creditInterventionOutcome(episodeId, assetId, {
+          tokensSaved,
+          outcomeDelta
+        });
+        if (isNegativeTransfer) {
+          this.store.recordAssetNegativeTransfer(assetId);
+          roversiMutated = true;
+        }
         if (tr?.transitioned) roversiMutated = true;
       }
     }
@@ -158,6 +725,7 @@ export class ConsolidationRunner {
     });
 
     if (tierDecision === "skip") {
+      updateBaselineIfSubstantive();
       if (roversiMutated && this.syncMirror) {
         this.store.syncMirrorForProject(episode.projectId);
       }
@@ -186,6 +754,7 @@ export class ConsolidationRunner {
         this.config.reflection.allowCloudForRestricted
       )
     ) {
+      updateBaselineIfSubstantive();
       if (roversiMutated && this.syncMirror) {
         this.store.syncMirrorForProject(episode.projectId);
       }
@@ -207,7 +776,7 @@ export class ConsolidationRunner {
       };
     }
 
-    // 4. Cloud Tier 1 / Tier 2 Distillation (strictly OUTSIDE SQLite transactions!)
+    // 4. Cloud Reflection (Two-Stage Single-Pass Planner by default + legacy forceOutput shim)
     this.store.setEpisodeReflectionState(episodeId, "reflecting");
     const candidates: DualLayerAsset[] = [];
     const overlayUpdates: HostOverlayUpdate[] = [];
@@ -217,9 +786,51 @@ export class ConsolidationRunner {
     const evictedAssetIds: string[] = [];
     const rejectedReports: AdmissionReport[] = [];
 
-    // 4a. Coverage-guided PinPatch if an active skill failed in this episode
-    if (analysis.hasSkillCoverageFailure) {
-      for (const skillId of analysis.failingSkillAssetIds) {
+    const existingPlaybooks = this.store
+      .listAssets({ projectId: episode.projectId, assetType: "playbook_delta", limit: 100 })
+      .filter((a) => a.status !== "archived" && a.portableCore.kind === "playbook_delta")
+      .map((a) => (a.portableCore.kind === "playbook_delta" ? a.portableCore.statement : ""));
+
+    const existingSkills = this.store
+      .listAssets({ projectId: episode.projectId, assetType: "procedural_skill", limit: 100 })
+      .filter((a) => a.status !== "archived" && a.portableCore.kind === "procedural_skill");
+
+    const hasCleanFollowedSkill = [...latestCoverageByAsset.entries()].some(([assetId, steps]) => {
+      if (steps.length === 0) return false;
+      const hasFailed = steps.some((s) => s.state === "failed");
+      const followed = steps.filter((s) => s.state === "followed").length;
+      return (
+        !hasFailed &&
+        followed / steps.length >= 0.75 &&
+        existingSkills.some((s) => s.assetId === assetId)
+      );
+    });
+    const shouldSkipRedundantSkill =
+      hasCleanFollowedSkill &&
+      !analysis.hasErrorRecovery &&
+      !analysis.hasUserCorrection &&
+      !analysis.hasSkillCoverageFailure;
+
+    const shouldRunSkillDistill =
+      tierDecision === "tier2" && analysis.isMultiStepVerified && !shouldSkipRedundantSkill;
+
+    const mockProvider = this.router.getMockProvider();
+    const useLegacyDistillers =
+      mockProvider.hasForcedOutput("distill_gene") ||
+      mockProvider.hasForcedOutput("curate_playbook") ||
+      mockProvider.hasForcedOutput("synthesize_filter");
+
+    const runPinPatchForFailingSkills = async (targetSlugs?: readonly string[]): Promise<void> => {
+      const targetIds = new Set<string>(analysis.failingSkillAssetIds);
+      if (targetIds.size === 0 && targetSlugs) {
+        for (const slug of targetSlugs) {
+          if (!slug) continue;
+          const bySlug = this.store.getAssetBySlug(episode.projectId, slug, "procedural_skill");
+          if (bySlug) targetIds.add(bySlug.assetId);
+        }
+      }
+      for (const skillId of targetIds) {
+        if (hitBudgetCap) break;
         const covSteps: CoverageStepRecord[] = [];
         for (const ev of events) {
           if (ev.type === "InterventionTelemetry" && ev.assetId === skillId && ev.coverageSteps) {
@@ -248,107 +859,290 @@ export class ConsolidationRunner {
           rejectedReports.push(patchRes.admissionReport);
         }
       }
-    }
+    };
 
-    // 4b. Tier 1: Strategy Gene / Pitfall Antibody distillation
-    if (!hitBudgetCap && analysis.hasErrorRecovery) {
-      const geneRes = await distillStrategyGene({
-        router: this.router,
-        episode: bundle,
-        analysis,
-        outcomes: allOutcomes,
-        policyKey: episode.policyKey,
-        driftAnchors
-      });
-      totalCostUsd += geneRes.costUsd;
-      if (geneRes.budgetExceeded) {
-        hitBudgetCap = true;
-      } else {
-        candidates.push(...geneRes.candidates);
-        if (geneRes.hostOverlayUpdates) {
-          overlayUpdates.push(...geneRes.hostOverlayUpdates);
+    if (useLegacyDistillers) {
+      if (analysis.hasSkillCoverageFailure) {
+        await runPinPatchForFailingSkills();
+      }
+      if (!hitBudgetCap && analysis.hasErrorRecovery) {
+        const geneRes = await distillStrategyGene({
+          router: this.router,
+          episode: bundle,
+          analysis,
+          outcomes: allOutcomes,
+          policyKey: episode.policyKey,
+          driftAnchors
+        });
+        totalCostUsd += geneRes.costUsd;
+        if (geneRes.budgetExceeded) hitBudgetCap = true;
+        else {
+          candidates.push(...geneRes.candidates);
+          if (geneRes.hostOverlayUpdates) overlayUpdates.push(...geneRes.hostOverlayUpdates);
         }
       }
-    }
+      const hasPortableErrorRecovery = analysis.recoveryChains.some(
+        (c) => c.failureDomain === "portable_core"
+      );
+      if (!hitBudgetCap && (analysis.hasUserCorrection || hasPortableErrorRecovery)) {
+        const pbRes = await curatePlaybookDeltas({
+          router: this.router,
+          episode: bundle,
+          analysis,
+          outcomes: allOutcomes,
+          policyKey: episode.policyKey,
+          driftAnchors,
+          existingPlaybookStatements: existingPlaybooks
+        });
+        totalCostUsd += pbRes.costUsd;
+        if (pbRes.budgetExceeded) hitBudgetCap = true;
+        else candidates.push(...pbRes.candidates);
+      }
+      if (!hitBudgetCap && analysis.hasOversizedNoisyOutput) {
+        const filterRes = await synthesizeObservationFilter({
+          router: this.router,
+          episode: bundle,
+          analysis,
+          outcomes: allOutcomes,
+          policyKey: episode.policyKey,
+          driftAnchors
+        });
+        totalCostUsd += filterRes.costUsd;
+        if (filterRes.budgetExceeded) hitBudgetCap = true;
+        else candidates.push(...filterRes.candidates);
+      }
+      if (!hitBudgetCap && shouldRunSkillDistill) {
+        const skillRes = await distillContrastiveSkill({
+          router: this.router,
+          episode: bundle,
+          analysis,
+          outcomes: allOutcomes,
+          policyKey: episode.policyKey,
+          driftAnchors,
+          existingSkills: existingSkills.map((a) => ({
+            slug: a.slug,
+            name: a.portableCore.kind === "procedural_skill" ? a.portableCore.name : a.slug,
+            description:
+              a.portableCore.kind === "procedural_skill" ? a.portableCore.description : ""
+          })),
+          allowedScriptedToolBinaries: this.config.security.allowedScriptedToolBinaries
+        });
+        totalCostUsd += skillRes.costUsd;
+        if (skillRes.budgetExceeded) hitBudgetCap = true;
+        else candidates.push(...skillRes.candidates);
+      }
+    } else {
+      // Unified Two-Stage Reflection:
+      // Stage 1: ONE Tier 1 `reflect_plan` call
+      const failingSkillSlug = analysis.failingSkillAssetIds[0]
+        ? this.store.getAsset(analysis.failingSkillAssetIds[0])?.slug
+        : undefined;
 
-    // 4c. Tier 1: ACE Playbook Delta curation (preferences & empirical invariants)
-    const hasPortableErrorRecovery = analysis.recoveryChains.some(
-      (c) => c.failureDomain === "portable_core"
-    );
-    if (!hitBudgetCap && (analysis.hasUserCorrection || hasPortableErrorRecovery)) {
-      const existingPlaybooks = this.store
-        .listAssets({ projectId: episode.projectId, assetType: "playbook_delta", limit: 100 })
-        .filter((a) => a.status !== "archived" && a.portableCore.kind === "playbook_delta")
-        .map((a) => (a.portableCore.kind === "playbook_delta" ? a.portableCore.statement : ""));
-
-      const pbRes = await curatePlaybookDeltas({
+      const planRes = await planEpisodeReflection({
         router: this.router,
         episode: bundle,
         analysis,
         outcomes: allOutcomes,
         policyKey: episode.policyKey,
         driftAnchors,
-        existingPlaybookStatements: existingPlaybooks
+        existingPlaybookStatements: existingPlaybooks,
+        existingSkills: existingSkills.map((a) => ({
+          slug: a.slug,
+          name: a.portableCore.kind === "procedural_skill" ? a.portableCore.name : a.slug,
+          description:
+            a.portableCore.kind === "procedural_skill" ? a.portableCore.description : ""
+        })),
+        shouldRunSkillDistill,
+        failingSkillSlug
       });
-      totalCostUsd += pbRes.costUsd;
-      if (pbRes.budgetExceeded) hitBudgetCap = true;
-      else candidates.push(...pbRes.candidates);
-    }
 
-    // 4d. Tier 1: Declarative ObservationFilter plugin synthesis
-    if (!hitBudgetCap && analysis.hasOversizedNoisyOutput) {
-      const filterRes = await synthesizeObservationFilter({
-        router: this.router,
-        episode: bundle,
-        analysis,
-        outcomes: allOutcomes,
-        policyKey: episode.policyKey,
-        driftAnchors
-      });
-      totalCostUsd += filterRes.costUsd;
-      if (filterRes.budgetExceeded) hitBudgetCap = true;
-      else candidates.push(...filterRes.candidates);
-    }
+      totalCostUsd += planRes.costUsd;
+      if (planRes.budgetExceeded) {
+        hitBudgetCap = true;
+      } else {
+        candidates.push(...planRes.candidates);
+        overlayUpdates.push(...planRes.hostOverlayUpdates);
+      }
 
-    // 4e. Tier 2: Contrastive Skill Distillation (SKILL-KD)
-    if (!hitBudgetCap && tierDecision === "tier2" && analysis.isMultiStepVerified) {
-      const skillRes = await distillContrastiveSkill({
-        router: this.router,
-        episode: bundle,
-        analysis,
-        outcomes: allOutcomes,
-        policyKey: episode.policyKey,
-        driftAnchors
-      });
-      totalCostUsd += skillRes.costUsd;
-      if (skillRes.budgetExceeded) hitBudgetCap = true;
-      else candidates.push(...skillRes.candidates);
+      // Stage 2: Invoke Tier 2 (`distill_skill` or `pin_patch`); explicit `create`/`update_existing` skips when clean followed skill already succeeded
+      if (!hitBudgetCap) {
+        const shouldRunStage2Skill =
+          !shouldSkipRedundantSkill &&
+          (planRes.skillAction === "create" || planRes.skillAction === "update_existing");
+        if (shouldRunStage2Skill) {
+          const skillRes = await distillContrastiveSkill({
+            router: this.router,
+            episode: bundle,
+            analysis,
+            outcomes: allOutcomes,
+            policyKey: episode.policyKey,
+            driftAnchors,
+            existingSkills: existingSkills.map((a) => ({
+              slug: a.slug,
+              name: a.portableCore.kind === "procedural_skill" ? a.portableCore.name : a.slug,
+              description:
+                a.portableCore.kind === "procedural_skill" ? a.portableCore.description : ""
+            })),
+            targetSkillSlug:
+              planRes.skillAction === "update_existing" && planRes.targetSkillSlug
+                ? planRes.targetSkillSlug
+                : undefined,
+            allowedScriptedToolBinaries: this.config.security.allowedScriptedToolBinaries
+          });
+          totalCostUsd += skillRes.costUsd;
+          if (skillRes.budgetExceeded) hitBudgetCap = true;
+          else candidates.push(...skillRes.candidates);
+        } else if (planRes.skillAction === "pin_patch" || analysis.hasSkillCoverageFailure) {
+          await runPinPatchForFailingSkills(
+            planRes.targetSkillSlug ? [planRes.targetSkillSlug] : undefined
+          );
+        }
+      }
     }
 
     // 5. Evaluate every candidate through all 5 PRD Admission Gates and commit admitted assets in short txs
     for (const candidate of candidates) {
-      // Reuse existing assetId/version if matching slug already exists in this project
-      const existingBySlug = this.store.getAssetBySlug(
-        candidate.projectId,
-        candidate.slug,
-        candidate.assetType
-      );
-      const prepared: DualLayerAsset = existingBySlug
-        ? {
+      // Preserve block_recommended ONLY for high-confidence pitfall genes with safe regex patterns
+      // that do NOT match ANY passing (`status === "ok"`) action in the current or recent project episodes
+      let normalizedCandidate = candidate;
+      if (candidate.portableCore.kind === "strategy_gene") {
+        const core = candidate.portableCore;
+        const safePatterns = core.commandOrActionPatterns.filter(
+          (p) => p.trim().length > 0 && validateSafeRegex(p).safe
+        );
+        const hasSafePatterns = safePatterns.length > 0;
+        const matchesPassingEpisodeAction =
+          core.actionPolicy.mode === "block_recommended" &&
+          hasGenePatternMatchingOkActionInProject(
+            this.store,
+            episode.projectId,
+            safePatterns,
+            core.triggerCategories,
+            events,
+            10
+          );
+        const mode =
+          core.actionPolicy.mode === "block_recommended" &&
+          candidate.confidence >= 0.85 &&
+          hasSafePatterns &&
+          !matchesPassingEpisodeAction
+            ? "block_recommended"
+            : "advise";
+        if (mode !== core.actionPolicy.mode) {
+          normalizedCandidate = {
             ...candidate,
-            assetId: existingBySlug.assetId,
-            version: existingBySlug.version + 1,
-            parentAssetId: existingBySlug.assetId,
+            portableCore: {
+              ...core,
+              actionPolicy: { ...core.actionPolicy, mode }
+            }
+          };
+        }
+      }
+
+      // Reuse existing assetId/version if matching slug or subsystem-compatible semantically equivalent skill exists
+      const existingBySlug = this.store.getAssetBySlug(
+        normalizedCandidate.projectId,
+        normalizedCandidate.slug,
+        normalizedCandidate.assetType
+      );
+      const existingMatch =
+        existingBySlug ??
+        (normalizedCandidate.assetType === "procedural_skill"
+          ? findSemanticallySimilarSkill(normalizedCandidate, existingSkills)
+          : undefined);
+
+      if (
+        existingMatch &&
+        (existingMatch.status === "proven" || existingMatch.status === "scripted_tool") &&
+        !analysis.hasSkillCoverageFailure
+      ) {
+        continue;
+      }
+
+      let mergedCore = normalizedCandidate.portableCore;
+      if (
+        existingMatch &&
+        existingMatch.portableCore.kind === "procedural_skill" &&
+        normalizedCandidate.portableCore.kind === "procedural_skill"
+      ) {
+        mergedCore = {
+          ...normalizedCandidate.portableCore,
+          slug: existingMatch.slug,
+          coverageStats: existingMatch.portableCore.coverageStats
+        };
+      } else if (
+        existingMatch &&
+        existingMatch.portableCore.kind === "strategy_gene" &&
+        normalizedCandidate.portableCore.kind === "strategy_gene"
+      ) {
+        const prev = existingMatch.portableCore;
+        const next = normalizedCandidate.portableCore;
+        const mergeUnique = (a: readonly string[], b: readonly string[]): string[] => [
+          ...new Set([...a, ...b])
+        ];
+        const seenFailKeys = new Set<string>();
+        const mergedFailureHistory = [...prev.failureHistory, ...next.failureHistory]
+          .filter((entry) => {
+            const key = `${entry.errorSignature}:${entry.episodeId}`;
+            if (seenFailKeys.has(key)) return false;
+            seenFailKeys.add(key);
+            return true;
+          })
+          .slice(-10);
+
+        mergedCore = {
+          ...next,
+          triggerCategories: [...new Set([...prev.triggerCategories, ...next.triggerCategories])],
+          triggerKeywords: mergeUnique(prev.triggerKeywords, next.triggerKeywords),
+          commandOrActionPatterns: mergeUnique(
+            prev.commandOrActionPatterns,
+            next.commandOrActionPatterns
+          ),
+          errorSignatures: mergeUnique(prev.errorSignatures, next.errorSignatures),
+          failureHistory: mergedFailureHistory,
+          deadEnds: mergeUnique(prev.deadEnds, next.deadEnds).slice(0, 8),
+          scopePathPatterns: mergeUnique(prev.scopePathPatterns, next.scopePathPatterns)
+        };
+      }
+
+      const prepared: DualLayerAsset = existingMatch
+        ? {
+            ...normalizedCandidate,
+            assetId: existingMatch.assetId,
+            slug: existingMatch.slug,
+            nicheBucket: existingMatch.nicheBucket,
+            version: existingMatch.version + 1,
+            parentAssetId: existingMatch.assetId,
+            portableCore: mergedCore,
+            hostOverlays: { ...existingMatch.hostOverlays, ...normalizedCandidate.hostOverlays },
+            confidence: Math.max(existingMatch.confidence, normalizedCandidate.confidence),
             evidenceEpisodeIds: [
-              ...new Set([...existingBySlug.evidenceEpisodeIds, ...candidate.evidenceEpisodeIds])
-            ]
+              ...new Set([
+                ...existingMatch.evidenceEpisodeIds,
+                ...normalizedCandidate.evidenceEpisodeIds
+              ])
+            ],
+            externalEvidenceCount:
+              existingMatch.externalEvidenceCount + normalizedCandidate.externalEvidenceCount,
+            hitCount: existingMatch.hitCount,
+            successCount: existingMatch.successCount,
+            failCount: existingMatch.failCount,
+            negativeTransferCount: existingMatch.negativeTransferCount,
+            breakEvenRatio: existingMatch.breakEvenRatio,
+            roiTokensSaved: existingMatch.roiTokensSaved,
+            roiCostUsd: Number((existingMatch.roiCostUsd + normalizedCandidate.roiCostUsd).toFixed(6)),
+            pinned: existingMatch.pinned,
+            muted: existingMatch.muted,
+            createdAt: existingMatch.createdAt,
+            lastHitAt: existingMatch.lastHitAt
           }
-        : candidate;
+        : normalizedCandidate;
 
       const report = evaluateAdmissionGates(this.store, prepared, {
-        predecessor: existingBySlug,
-        sourceEpisodePolicyKeys: existingBySlug
-          ? [existingBySlug.policyKey, episode.policyKey]
+        predecessor: existingMatch,
+        isDriftOrPatchRepair: existingMatch?.status === "suspect",
+        sourceEpisodePolicyKeys: existingMatch
+          ? [existingMatch.policyKey, episode.policyKey]
           : [episode.policyKey],
         sourceExternalOutcomes: allOutcomes,
         hasVerifiedUserSteering: analysis.hasUserCorrection,
@@ -362,12 +1156,16 @@ export class ConsolidationRunner {
         continue;
       }
 
+      const nextStatus =
+        existingMatch?.status === "active" ? "active" : (report.assignedStatus ?? "shadow");
       const toPersist: DualLayerAsset = {
         ...prepared,
-        status: report.assignedStatus ?? "shadow"
+        status: nextStatus
       };
       const saved = this.store.upsertAsset(toPersist, {
-        changeReason: existingBySlug ? `consolidate_update:${episodeId}` : `consolidate_new:${episodeId}`,
+        changeReason: existingMatch
+          ? `consolidate_update:${episodeId}`
+          : `consolidate_new:${episodeId}`,
         admissionReport: report,
         maxActiveAssetsPerNiche: this.config.budget.maxActiveAssetsPerNiche
       });
@@ -412,6 +1210,8 @@ export class ConsolidationRunner {
       );
       admittedAssetIds.push(saved.asset.assetId);
     }
+
+    updateBaselineIfSubstantive();
 
     // 6. Sync human-readable `~/.rsion/` mirror OUTSIDE any SQLite transaction
     const mutated = admittedAssetIds.length > 0 || evictedAssetIds.length > 0 || roversiMutated;

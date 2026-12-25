@@ -7,6 +7,7 @@ export {
 } from "./translator.js";
 
 export {
+  resolveEventTimeoutMs,
   runHookFast,
   tryDebouncedDaemonSpawn,
   type RunHookFastOptions,

@@ -17,9 +17,11 @@ import {
   PolicyKeySchema,
   PortableCoreSchema,
   ProxyDecorateRequestSchema,
+  ReflectionPlanWireSchema,
   RsionConfigSchema,
   RubricCriticWireSchema,
   SDK_L4_CAPABILITY,
+  ScriptedToolWireSchema,
   SkillWireSchema,
   SubstrateCapabilityProfileSchema,
   canonicalJson,
@@ -326,17 +328,69 @@ describe("@rsion/uhal", () => {
     const idx = extractSearchableText(asset);
     expect(idx.title).toContain("Vitest");
     expect(idx.searchableText).toContain("ERR_MODULE_NOT_FOUND");
+    expect(asset.negativeTransferCount).toBe(0);
+
+    // ProceduralSkill FTS indexing excludes incidental step.instruction / matchHints / antiPatterns noise
+    const skillAsset = DualLayerAssetSchema.parse({
+      assetId: "skill_fts_scope",
+      projectId: "git:github.com/org/repo",
+      assetType: "procedural_skill",
+      slug: "handler-registration",
+      nicheBucket: "skill:handlers",
+      status: "active",
+      version: 1,
+      policyKey: { projectId: "git:github.com/org/repo", authContext: "local_dev", sensitivityTier: "internal" },
+      portableCore: {
+        kind: "procedural_skill",
+        name: "Register Operation Handler",
+        slug: "handler-registration",
+        description: "Add operation handler to src/registry.mjs",
+        whenToUse: ["When implementing a new ledger operation handler"],
+        preconditions: ["ops.json fixture entry required"],
+        steps: [
+          {
+            stepId: "step_1",
+            order: 1,
+            title: "Create handler file",
+            instruction: "Avoid unrelated npm run diagnose command and never inspect DIAGNOSTICS_OK here",
+            matchHints: ["diagnose", "package.json"],
+            required: true
+          },
+          {
+            stepId: "step_2",
+            order: 2,
+            title: "Verify registry",
+            instruction: "Run handler verification",
+            matchHints: ["run-tests"],
+            required: true
+          }
+        ],
+        antiPatterns: ["Skipping DIAGNOSTICS_OK unrelated checks"],
+        verificationChecklist: ["REGISTRY_OK"]
+      },
+      confidence: 0.9,
+      createdAt: now,
+      updatedAt: now
+    });
+    const skillIdx = extractSearchableText(skillAsset);
+    expect(skillIdx.searchableText).toContain("handler-registration");
+    expect(skillIdx.searchableText).toContain("Create handler file");
+    expect(skillIdx.searchableText).not.toContain("DIAGNOSTICS_OK");
+    expect(skillIdx.searchableText).not.toContain("diagnose");
+    expect(skillIdx.searchableText).not.toContain("package.json");
   });
 
   it("produces OpenAI strict-mode & Gemini-compatible JSON schemas for all LLM wire schemas", () => {
     const wireSchemas = [
       GeneWireSchema,
       SkillWireSchema,
+      ScriptedToolWireSchema,
       PlaybookDeltaWireSchema,
       FilterPluginWireSchema,
       PinPatchWireSchema,
       RubricCriticWireSchema,
-      MetaReviewWireSchema
+      MetaReviewWireSchema,
+      ReflectionPlanWireSchema
     ];
     for (const s of wireSchemas) {
       const openaiSchema = toOpenAIStrictJsonSchema(s);
@@ -349,6 +403,26 @@ describe("@rsion/uhal", () => {
     const exported = exportJsonSchemas();
     expect(Object.keys(exported)).toContain("DualLayerAsset");
     expect(Object.keys(exported)).toContain("GeneWire");
+    expect(Object.keys(exported)).toContain("ScriptedToolWire");
+    expect(Object.keys(exported)).toContain("ReflectionPlanWire");
+
+    const parsedPlan = ReflectionPlanWireSchema.parse({
+      genes: [],
+      playbookEntries: [],
+      filterPlugin: null,
+      skillAction: "none",
+      targetSkillSlug: null,
+      skillRationale: "No skill changes needed"
+    });
+    expect(parsedPlan.skillAction).toBe("none");
+
+    const parsedToolWire = ScriptedToolWireSchema.parse({
+      toolName: "rsion_tool_diag_check",
+      description: "Run repository diagnostics verification",
+      argvTemplate: ["node", "scripts/run-diagnostics.mjs"],
+      timeoutMs: 60000
+    });
+    expect(parsedToolWire.timeoutMs).toBe(60000);
   });
 
   it("validates RsionConfig defaults (no Anthropic /v1 bug, restricted opt-in off, entropy len 24)", () => {

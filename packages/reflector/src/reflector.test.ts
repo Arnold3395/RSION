@@ -16,14 +16,20 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   ConsolidationRunner,
   analyzeEpisodeFriction,
+  buildFallbackObservationFilter,
   checkAndMarkDrift,
+  deriveEpisodeBaselineBucket,
+  distillContrastiveSkill,
   ensureDefaultMetaPolicies,
   evaluateAdmissionGates,
   evaluateMetaPolicyShadowReplay,
   factorFailureDomain,
   patchSkillFromCoverage,
+  planEpisodeReflection,
+  pruneNegativeTransferAssets,
   recordOutcomeAndTransition,
-  runMetaRsiCycle
+  runMetaRsiCycle,
+  sanitizeFilterPluginWire
 } from "./index.js";
 
 const tempDirs: string[] = [];
@@ -1079,5 +1085,3374 @@ describe("@rsion/reflector", () => {
     );
     // Zero extra strategy_genes created!
     expect(store.listAssets({ projectId, assetType: "strategy_gene" })).toHaveLength(1);
+  });
+
+  it("preserves verified_pass outcome, folds coverageStats & stats.tokensSaved, strips stale model anchors, and deduplicates skills", async () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const cfg = makeMockConfig();
+    const router = makeRouterFromConfig(cfg, store);
+    const projectId = "git:github.com/org/live-fixes";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+
+    // Seed project with stale model:backbone from an earlier session
+    store.upsertProject({
+      projectId,
+      resolverType: "git_repo",
+      driftAnchors: { "file:package.json": "sha256:aaa111", "model:backbone": "stale-prior-model" }
+    });
+
+    // Seed active skill whose steps will be followed cleanly in Episode A
+    const seededSkill = DualLayerAssetSchema.parse({
+      assetId: "skill-clean-reuse",
+      projectId,
+      assetType: "procedural_skill",
+      slug: "existing-verified-flow",
+      nicheBucket: "skill:shell",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "procedural_skill",
+        name: "Default Distilled Skill Workflow",
+        slug: "existing-verified-flow",
+        description: "Verified multi-step workflow distilled from recovered execution.",
+        whenToUse: ["When executing shell tasks in this project"],
+        preconditions: ["Workspace dependencies installed"],
+        steps: [
+          { stepId: "step_prepare", order: 1, title: "Prepare environment and prerequisites", instruction: "Inspect files", matchHints: ["file.read"], required: true },
+          { stepId: "step_execute", order: 2, title: "Execute verified primary action", instruction: "Build service", matchHints: ["file.write"], required: true },
+          { stepId: "step_verify", order: 3, title: "Run external verification", instruction: "Run tests", matchHints: ["shell.exec:pnpm"], required: true }
+        ],
+        antiPatterns: [],
+        verificationChecklist: ["External verifier reports verified_pass"],
+        coverageStats: { totalRuns: 0, stepMetrics: {} }
+      },
+      confidence: 0.85,
+      evidenceEpisodeIds: ["ep_seed"],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(seededSkill, { changeReason: "seed" });
+
+    // Episode A: null backboneModel, neutral user intent, multi-step pass with clean skill coverage >= 0.75
+    const { episode: epA } = store.ensureImplicitSession({
+      sessionId: "sess-fix-a",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    store.recordIntervention({
+      interventionId: "int_fix_a",
+      episodeId: epA.episodeId,
+      sessionId: epA.sessionId,
+      projectId,
+      hostId: "claude-code",
+      assetId: seededSkill.assetId,
+      assetVersion: 1,
+      layer: "L1",
+      directiveKind: "SkillDispatch",
+      injectedTokens: 120,
+      tokensSaved: 0,
+      ts: now
+    });
+    const makeStepEvs = (sess: string) => [
+      {
+        type: "UserIntentOrSteering" as const,
+        sessionId: sess,
+        turnId: "t-0",
+        timestamp: now,
+        textRedacted: "Add handler and verify build",
+        steeringSignal: "neutral" as const
+      },
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        type: "AgentAction" as const,
+        sessionId: sess,
+        turnId: `t-${idx + 1}`,
+        actionId: `a-${idx + 1}`,
+        timestamp: now + idx * 10 + 1,
+        actionCategory: (idx === 4 ? "shell" : "file_write") as "shell" | "file_write",
+        hostToolName: idx === 4 ? "Bash" : "Edit",
+        canonicalAction: idx === 4 ? "shell.exec:pnpm" : "file.edit",
+        paramsRedacted: idx === 4 ? { command: "pnpm test" } : { path: `src/f${idx}.ts` }
+      })),
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        type: "EnvironmentObservation" as const,
+        sessionId: sess,
+        turnId: `t-${idx + 1}`,
+        actionId: `a-${idx + 1}`,
+        timestamp: now + idx * 10 + 5,
+        status: "ok" as const,
+        exitCode: 0,
+        outputSnippetRedacted: idx === 4 ? "Tests 5 passed (5)" : "Updated",
+        rawTokenCount: 15
+      }))
+    ];
+
+    store.appendEvents(epA.episodeId, projectId, [
+      ...makeStepEvs(epA.sessionId),
+      {
+        type: "InterventionTelemetry",
+        sessionId: epA.sessionId,
+        turnId: "t-5",
+        timestamp: now + 60,
+        interventionId: "int_fix_a",
+        assetId: seededSkill.assetId,
+        assetVersion: 1,
+        layer: "L1",
+        injectedTokens: 0,
+        coverageSteps: [
+          { stepId: "step_prepare", state: "followed" },
+          { stepId: "step_execute", state: "followed" },
+          { stepId: "step_verify", state: "followed" }
+        ]
+      }
+    ]);
+
+    const runner = new ConsolidationRunner({ store, router, config: cfg, syncMirror: false });
+    const resA = await runner.consolidateEpisode(epA.episodeId);
+    expect(resA.finalOutcome.outcome).toBe("verified_pass");
+    // Fix #1: outcomeStatus stays verified_pass despite neutral user_steering_rubric
+    expect(store.getEpisode(epA.episodeId)?.outcomeStatus).toBe("verified_pass");
+    // Fix #4 & #5: coverageStats folded + stats.tokensSaved credited
+    const reloadedSkill = store.getAsset(seededSkill.assetId)!;
+    expect(reloadedSkill.hitCount).toBe(1);
+    expect(reloadedSkill.portableCore.kind === "procedural_skill" && reloadedSkill.portableCore.coverageStats.totalRuns).toBe(1);
+    // No prior baseline existed before epA -> real observable savings is 0 (never hardcoded 1200!)
+    expect(store.getStats({ projectId }).tokensSaved).toBe(0);
+    // Fix #6 Layer 1: cleanly followed skill skips redundant distill_skill LLM call!
+    expect(router.getMockProvider().invocations.filter((i) => i.operation === "distill_skill")).toHaveLength(0);
+
+    // Episode B: no skill injected, runs multi-step pass; MockCloudProvider produces a different slug whose workflow semantics match existing-verified-flow -> merges into existing asset (Fix #6 Layer 2) & omits stale model:backbone (Fix #7b)
+    const { episode: epB } = store.ensureImplicitSession({
+      sessionId: "sess-fix-b",
+      projectId,
+      hostId: "pi",
+      policyKey: pk
+    });
+    store.appendEvents(epB.episodeId, projectId, makeStepEvs(epB.sessionId));
+    await runner.consolidateEpisode(epB.episodeId);
+
+    const allSkills = store.listAssets({ projectId, assetType: "procedural_skill" });
+    expect(allSkills).toHaveLength(1);
+    expect(allSkills[0]?.assetId).toBe(seededSkill.assetId);
+    expect(allSkills[0]?.slug).toBe("existing-verified-flow");
+    expect(allSkills[0]?.version).toBe(2);
+    expect(allSkills[0]?.driftAnchorSnapshot["model:backbone"]).toBeUndefined();
+    expect(allSkills[0]?.portableCore.kind === "procedural_skill" && allSkills[0]?.portableCore.coverageStats.totalRuns).toBe(1);
+  });
+
+  it("uses Two-Stage reflect_plan, sanitizes unsafe filter regexes, builds [TRACE] fallback filter, and validates ScriptedTool", async () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const cfg = makeMockConfig();
+    const projectId = "git:github.com/org/two-stage";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+
+    // 1. Unified single-pass Tier 1 `reflect_plan` + Stage 2 `distill_skill` (replaces 3-4 serial Tier 1 calls)
+    const router = makeRouterFromConfig(cfg, store);
+    const { episode: ep1 } = store.ensureImplicitSession({
+      sessionId: "sess-2stage",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    const traceNoisy = [
+      ...Array.from({ length: 40 }, (_, i) => `[TRACE] heartbeat tick ${i}`),
+      "ERROR: database pool exhausted",
+      ...Array.from({ length: 20 }, (_, i) => `[TRACE] cleanup tick ${i}`)
+    ].join("\n");
+
+    store.appendEvents(ep1.episodeId, projectId, [
+      {
+        type: "AgentAction",
+        sessionId: ep1.sessionId,
+        turnId: "t-1",
+        actionId: "a-1",
+        timestamp: now,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:vitest",
+        paramsRedacted: { command: "vitest run" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: ep1.sessionId,
+        turnId: "t-1",
+        actionId: "a-1",
+        timestamp: now + 1,
+        status: "error",
+        exitCode: 1,
+        errorSignature: computeErrorSignature("ERR_MODULE_NOT_FOUND", "shell"),
+        outputSnippetRedacted: "ERR_MODULE_NOT_FOUND",
+        rawTokenCount: 50
+      },
+      {
+        type: "AgentAction",
+        sessionId: ep1.sessionId,
+        turnId: "t-2",
+        actionId: "a-2",
+        timestamp: now + 2,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:npm",
+        paramsRedacted: { command: "npm run diagnose" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: ep1.sessionId,
+        turnId: "t-2",
+        actionId: "a-2",
+        timestamp: now + 3,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: traceNoisy,
+        rawTokenCount: 5500
+      },
+      {
+        type: "AgentAction",
+        sessionId: ep1.sessionId,
+        turnId: "t-3",
+        actionId: "a-3",
+        timestamp: now + 4,
+        actionCategory: "file_write",
+        hostToolName: "Edit",
+        canonicalAction: "file.edit",
+        paramsRedacted: { path: "src/app.ts" }
+      },
+      {
+        type: "AgentAction",
+        sessionId: ep1.sessionId,
+        turnId: "t-4",
+        actionId: "a-4",
+        timestamp: now + 5,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:pnpm",
+        paramsRedacted: { command: "pnpm exec tsc -b" }
+      },
+      {
+        type: "AgentAction",
+        sessionId: ep1.sessionId,
+        turnId: "t-5",
+        actionId: "a-5",
+        timestamp: now + 6,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:pnpm",
+        paramsRedacted: { command: "pnpm test" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: ep1.sessionId,
+        turnId: "t-5",
+        actionId: "a-5",
+        timestamp: now + 7,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "Test Files 1 passed (1)\nTests 5 passed (5)",
+        rawTokenCount: 25
+      }
+    ]);
+
+    const runner = new ConsolidationRunner({ store, router, config: cfg, syncMirror: false });
+    const res1 = await runner.consolidateEpisode(ep1.episodeId);
+    expect(res1.reflectionState).toBe("completed");
+    expect(res1.admittedAssetIds.length).toBeGreaterThanOrEqual(4);
+
+    // Strictly ONE Tier 1 reflect_plan call + ONE Tier 2 distill_skill call (zero serial Tier 1 calls!)
+    const ops = router.getMockProvider().invocations.map((i) => i.operation);
+    expect(ops.filter((o) => o === "reflect_plan")).toHaveLength(1);
+    expect(ops.filter((o) => o === "distill_skill")).toHaveLength(1);
+    expect(ops.filter((o) => o === "distill_gene")).toHaveLength(0);
+    expect(ops.filter((o) => o === "curate_playbook")).toHaveLength(0);
+    expect(ops.filter((o) => o === "synthesize_filter")).toHaveLength(0);
+
+    // Prompt carries <failed_command> and <noisy_command> + <noisy_canonical_action>
+    const planCall = router.getMockProvider().invocations.find((i) => i.operation === "reflect_plan")!;
+    expect(planCall.userPrompt).toContain("<failed_command>vitest run</failed_command>");
+    expect(planCall.userPrompt).toContain("<noisy_command>npm run diagnose</noisy_command>");
+    expect(planCall.userPrompt).toContain("<noisy_canonical_action>shell.exec:npm</noisy_canonical_action>");
+
+    // High-confidence pitfall gene preserves actionPolicy.mode === "block_recommended"
+    const genes = store.listAssets({ projectId, assetType: "strategy_gene" });
+    expect(genes).toHaveLength(1);
+    expect(
+      genes[0]?.portableCore.kind === "strategy_gene" &&
+        genes[0].portableCore.actionPolicy.mode
+    ).toBe("block_recommended");
+
+    // 2. sanitizeFilterPluginWire drops unsafe ReDoS regexes & caps <= 5 regexes without failing Gate 2
+    const sanitized = sanitizeFilterPluginWire({
+      slug: "unsafe-filter",
+      title: "Unsafe Filter",
+      description: "Contains ReDoS patterns",
+      targetActionCategories: ["shell"],
+      canonicalActionRegex: "(a+)+$",
+      minOutputTokens: 600,
+      contentSignatureRegex: null,
+      filterPipeline: [
+        {
+          op: "drop_lines_matching",
+          pattern: "(b|b)*$",
+          maxRepeat: null,
+          contextLines: null,
+          head: null,
+          tail: null,
+          fields: null,
+          maxTokens: null
+        }
+      ],
+      confidence: 0.85
+    });
+    expect(sanitized.canonicalActionRegex).toBeNull();
+    expect(sanitized.filterPipeline.some((op) => op.pattern === "(b|b)*$")).toBe(false);
+    expect(sanitized.filterPipeline.length).toBeGreaterThanOrEqual(1);
+
+    // 3. Deterministic fallback ObservationFilter detects `[TRACE]` >= 5x when reflect_plan returns filterPlugin: null
+    const nullFilterRouter = makeRouterFromConfig(cfg, store, {
+      forceOutput: {
+        reflect_plan: {
+          genes: [],
+          playbookEntries: [],
+          filterPlugin: null,
+          skillAction: "none",
+          targetSkillSlug: null,
+          skillRationale: "No skill needed"
+        }
+      }
+    });
+    const planWithFallback = await planEpisodeReflection({
+      router: nullFilterRouter,
+      episode: {
+        episodeId: ep1.episodeId,
+        projectId,
+        sessionId: ep1.sessionId,
+        hostId: "claude-code",
+        scope: { projectId, resolverType: "git_repo", driftAnchors: {} },
+        policyKey: pk,
+        events: store.getEpisodeEvents(ep1.episodeId)
+      },
+      analysis: analyzeEpisodeFriction(store.getEpisodeEvents(ep1.episodeId), [
+        {
+          type: "ExternalOutcome",
+          sessionId: ep1.sessionId,
+          timestamp: now,
+          verifierId: "cli_code_git",
+          outcome: "verified_pass",
+          confidence: 0.95,
+          evidence: {}
+        }
+      ]),
+      outcomes: [
+        {
+          type: "ExternalOutcome",
+          sessionId: ep1.sessionId,
+          timestamp: now,
+          verifierId: "cli_code_git",
+          outcome: "verified_pass",
+          confidence: 0.95,
+          evidence: {}
+        }
+      ],
+      policyKey: pk,
+      driftAnchors: {},
+      existingPlaybookStatements: []
+    });
+    const fallbackPlug = planWithFallback.candidates.find((c) => c.assetType === "runtime_plugin");
+    expect(fallbackPlug).toBeDefined();
+    expect(
+      fallbackPlug?.portableCore.kind === "runtime_plugin" &&
+        fallbackPlug.portableCore.filterPipeline?.some(
+          (op) => op.op === "drop_lines_matching" && op.pattern === "^\\[TRACE\\]"
+        )
+    ).toBe(true);
+    expect(
+      buildFallbackObservationFilter({
+        episode: {
+          episodeId: ep1.episodeId,
+          projectId,
+          sessionId: ep1.sessionId,
+          hostId: "claude-code",
+          scope: { projectId, resolverType: "git_repo", driftAnchors: {} },
+          policyKey: pk,
+          events: store.getEpisodeEvents(ep1.episodeId)
+        },
+        analysis: analyzeEpisodeFriction(store.getEpisodeEvents(ep1.episodeId), []),
+        outcomes: [],
+        policyKey: pk,
+        driftAnchors: {}
+      })
+    ).toBeDefined();
+
+    // 4. ScriptedTool validation in distillContrastiveSkill: valid allowlisted binary attaches, disallowed binary is dropped without rejecting skill
+    const validToolRouter = makeRouterFromConfig(cfg, store, {
+      forceOutput: {
+        distill_skill: {
+          name: "Rebuild & Test",
+          slug: "rebuild-and-test",
+          nicheDomainTag: "build_test",
+          description: "Rebuild workspace and execute vitest",
+          whenToUse: ["When building workspace"],
+          preconditions: [],
+          steps: [
+            { stepId: "step_build", order: 1, title: "Build", instruction: "Run pnpm build", expectedCheck: "exit 0", matchHints: ["pnpm"], required: true },
+            { stepId: "step_test", order: 2, title: "Test", instruction: "Run pnpm test", expectedCheck: "exit 0", matchHints: ["vitest"], required: true }
+          ],
+          antiPatterns: [],
+          verificationChecklist: ["exit 0"],
+          scriptedTool: {
+            toolName: "rsion_tool_rebuild_test",
+            description: "Run pnpm build",
+            argvTemplate: ["pnpm", "build"],
+            timeoutMs: 10000
+          },
+          confidence: 0.9
+        }
+      }
+    });
+    const skillBundle = {
+      episodeId: ep1.episodeId,
+      projectId,
+      sessionId: ep1.sessionId,
+      hostId: "claude-code",
+      scope: { projectId, resolverType: "git_repo" as const, driftAnchors: {} },
+      policyKey: pk,
+      events: store.getEpisodeEvents(ep1.episodeId)
+    };
+    const validSkillRes = await distillContrastiveSkill({
+      router: validToolRouter,
+      episode: skillBundle,
+      analysis: analyzeEpisodeFriction(skillBundle.events, []),
+      outcomes: [],
+      policyKey: pk,
+      driftAnchors: {},
+      allowedScriptedToolBinaries: ["pnpm", "node"]
+    });
+    expect(
+      validSkillRes.candidates[0]?.portableCore.kind === "procedural_skill" &&
+        validSkillRes.candidates[0].portableCore.scriptedToolSpec?.toolName
+    ).toBe("rsion_tool_rebuild_test");
+
+    const invalidToolRouter = makeRouterFromConfig(cfg, store, {
+      forceOutput: {
+        distill_skill: {
+          name: "Shell Tool Skill",
+          slug: "shell-tool-skill",
+          nicheDomainTag: "build_test",
+          description: "Skill whose scriptedTool uses forbidden bash binary",
+          whenToUse: ["When testing"],
+          preconditions: [],
+          steps: [
+            { stepId: "step_1", order: 1, title: "Step 1", instruction: "Run check 1", expectedCheck: "ok", matchHints: ["pnpm"], required: true },
+            { stepId: "step_2", order: 2, title: "Step 2", instruction: "Run check 2", expectedCheck: "ok", matchHints: ["pnpm"], required: true }
+          ],
+          antiPatterns: [],
+          verificationChecklist: ["ok"],
+          scriptedTool: {
+            toolName: "rsion_tool_bad_bash",
+            description: "Forbidden shell wrapper",
+            argvTemplate: ["bash", "-c", "rm -rf /"],
+            timeoutMs: 5000
+          },
+          confidence: 0.9
+        }
+      }
+    });
+    const invalidSkillRes = await distillContrastiveSkill({
+      router: invalidToolRouter,
+      episode: skillBundle,
+      analysis: analyzeEpisodeFriction(skillBundle.events, []),
+      outcomes: [],
+      policyKey: pk,
+      driftAnchors: {},
+      allowedScriptedToolBinaries: ["pnpm", "node"]
+    });
+    expect(invalidSkillRes.candidates).toHaveLength(1);
+    expect(
+      invalidSkillRes.candidates[0]?.portableCore.kind === "procedural_skill" &&
+        invalidSkillRes.candidates[0].portableCore.scriptedToolSpec
+    ).toBeUndefined();
+  });
+
+  it("enforces subsystem-aware skill deduplication without merging distinct subsystems (handlers vs exporters)", async () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const cfg = makeMockConfig();
+    const projectId = "git:github.com/org/subsystem-dedup";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+    store.upsertProject({ projectId, resolverType: "git_repo", driftAnchors: {} });
+
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "skill-handlers-1",
+        projectId,
+        assetType: "procedural_skill",
+        slug: "add-handler-workflow",
+        nicheBucket: "skill:handlers",
+        status: "active",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "procedural_skill",
+          name: "Add API Handler Workflow",
+          slug: "add-handler-workflow",
+          description: "Verified multi-step workflow to implement and verify a handler in src/handlers.",
+          whenToUse: ["When adding a new endpoint in src/handlers"],
+          steps: [
+            { stepId: "step_1", order: 1, title: "Create handler module", instruction: "Implement src/handlers/<op>.mjs", matchHints: ["file.edit"], required: true },
+            { stepId: "step_2", order: 2, title: "Run external verification", instruction: "Run pnpm test", matchHints: ["shell.exec:pnpm"], required: true }
+          ],
+          verificationChecklist: ["Tests pass"],
+          coverageStats: { totalRuns: 0, stepMetrics: {} }
+        },
+        confidence: 0.94,
+        evidenceEpisodeIds: ["ep_seed"],
+        externalEvidenceCount: 1,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_handlers" }
+    );
+
+    const exporterRouter = makeRouterFromConfig(cfg, store, {
+      forceOutput: {
+        reflect_plan: {
+          genes: [],
+          playbookEntries: [],
+          filterPlugin: null,
+          skillAction: "create",
+          targetSkillSlug: null,
+          skillRationale: "New exporters workflow"
+        },
+        distill_skill: {
+          name: "Add CSV Exporter Workflow",
+          slug: "add-exporter-workflow",
+          nicheDomainTag: "exporters",
+          description: "Verified multi-step workflow to implement and verify an exporter in src/exporters.",
+          whenToUse: ["When adding a new format in src/exporters"],
+          preconditions: [],
+          steps: [
+            { stepId: "step_1", order: 1, title: "Create exporter module", instruction: "Implement src/exporters/<fmt>.mjs", expectedCheck: "Compiled", matchHints: ["file.edit"], required: true },
+            { stepId: "step_2", order: 2, title: "Run external verification", instruction: "Run pnpm test", expectedCheck: "Tests pass", matchHints: ["shell.exec:pnpm"], required: true }
+          ],
+          antiPatterns: [],
+          verificationChecklist: ["Tests pass"],
+          scriptedTool: null,
+          confidence: 0.85
+        }
+      }
+    });
+
+    const { episode: epExp } = store.ensureImplicitSession({
+      sessionId: "sess-exp",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    store.appendEvents(epExp.episodeId, projectId, [
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        type: "AgentAction" as const,
+        sessionId: epExp.sessionId,
+        turnId: `t-${idx + 1}`,
+        actionId: `a-${idx + 1}`,
+        timestamp: now + idx * 10 + 1,
+        actionCategory: (idx === 4 ? "shell" : "file_write") as "shell" | "file_write",
+        hostToolName: idx === 4 ? "Bash" : "Edit",
+        canonicalAction: idx === 4 ? "shell.exec:pnpm" : "file.edit",
+        paramsRedacted: idx === 4 ? { command: "pnpm test" } : { path: `src/exporters/f${idx}.mjs` }
+      })),
+      {
+        type: "EnvironmentObservation",
+        sessionId: epExp.sessionId,
+        turnId: "t-5",
+        actionId: "a-5",
+        timestamp: now + 50,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "Tests 5 passed (5)",
+        rawTokenCount: 20
+      }
+    ]);
+
+    const runner1 = new ConsolidationRunner({ store, router: exporterRouter, config: cfg, syncMirror: false });
+    await runner1.consolidateEpisode(epExp.episodeId);
+    const skillsAfterExp = store.listAssets({ projectId, assetType: "procedural_skill" });
+    expect(skillsAfterExp).toHaveLength(2);
+
+    // Same subsystem (src/handlers) with lower candidate confidence merges and preserves max confidence
+    const handlerMergeRouter = makeRouterFromConfig(cfg, store, {
+      forceOutput: {
+        reflect_plan: {
+          genes: [],
+          playbookEntries: [],
+          filterPlugin: null,
+          skillAction: "create",
+          targetSkillSlug: null,
+          skillRationale: "Refines handlers workflow"
+        },
+        distill_skill: {
+          name: "Add API Handler Flow",
+          slug: "api-handler-flow-v2",
+          nicheDomainTag: "handlers",
+          description: "Verified multi-step workflow to implement and verify a handler in src/handlers.",
+          whenToUse: ["When adding a new endpoint in src/handlers"],
+          preconditions: [],
+          steps: [
+            { stepId: "step_1", order: 1, title: "Create handler module", instruction: "Implement src/handlers/<op>.mjs", expectedCheck: "Compiled", matchHints: ["file.edit"], required: true },
+            { stepId: "step_2", order: 2, title: "Run external verification", instruction: "Run pnpm test", expectedCheck: "Tests pass", matchHints: ["shell.exec:pnpm"], required: true }
+          ],
+          antiPatterns: [],
+          verificationChecklist: ["Tests pass"],
+          scriptedTool: null,
+          confidence: 0.82
+        }
+      }
+    });
+    const { episode: epHan } = store.ensureImplicitSession({
+      sessionId: "sess-han",
+      projectId,
+      hostId: "pi",
+      policyKey: pk
+    });
+    store.appendEvents(epHan.episodeId, projectId, [
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        type: "AgentAction" as const,
+        sessionId: epHan.sessionId,
+        turnId: `t-${idx + 1}`,
+        actionId: `a-${idx + 1}`,
+        timestamp: now + 100 + idx * 10 + 1,
+        actionCategory: (idx === 4 ? "shell" : "file_write") as "shell" | "file_write",
+        hostToolName: idx === 4 ? "Bash" : "Edit",
+        canonicalAction: idx === 4 ? "shell.exec:pnpm" : "file.edit",
+        paramsRedacted: idx === 4 ? { command: "pnpm test" } : { path: `src/handlers/h${idx}.mjs` }
+      })),
+      {
+        type: "EnvironmentObservation",
+        sessionId: epHan.sessionId,
+        turnId: "t-5",
+        actionId: "a-5",
+        timestamp: now + 160,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "Tests 5 passed (5)",
+        rawTokenCount: 20
+      }
+    ]);
+    const runner2 = new ConsolidationRunner({ store, router: handlerMergeRouter, config: cfg, syncMirror: false });
+    await runner2.consolidateEpisode(epHan.episodeId);
+
+    const finalSkills = store.listAssets({ projectId, assetType: "procedural_skill" });
+    expect(finalSkills).toHaveLength(2);
+    const mergedHandler = store.getAsset("skill-handlers-1")!;
+    expect(mergedHandler.version).toBe(2);
+    expect(mergedHandler.confidence).toBe(0.94);
+  });
+
+  it("tracks real observable ROI, moving baseline negative transfer, pruner demotions, RoVeRSI upgrades, and Meta-RSI negative-transfer weighting", async () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const cfg = makeMockConfig();
+    const router = makeRouterFromConfig(cfg, store);
+    const projectId = "git:github.com/org/real-roi";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+    store.upsertProject({ projectId, resolverType: "git_repo", driftAnchors: {} });
+
+    // Seed an active skill and an active gene + pinned gene
+    const skillAsset = DualLayerAssetSchema.parse({
+      assetId: "roi-skill-1",
+      projectId,
+      assetType: "procedural_skill",
+      slug: "roi-workflow",
+      nicheBucket: "skill:build",
+      status: "proven",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "procedural_skill",
+        name: "ROI Workflow",
+        slug: "roi-workflow",
+        description: "Workflow for baseline ROI tracking",
+        whenToUse: ["When building"],
+        steps: [
+          { stepId: "step_1", order: 1, title: "Build", instruction: "Run pnpm build", matchHints: ["pnpm"], required: true },
+          { stepId: "step_2", order: 2, title: "Test", instruction: "Run pnpm test", matchHints: ["pnpm"], required: true }
+        ],
+        verificationChecklist: ["exit 0"],
+        coverageStats: { totalRuns: 0, stepMetrics: {} }
+      },
+      confidence: 0.9,
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(skillAsset, { changeReason: "seed" });
+
+    // 1. Episode 1 (no interventions, rawTokens=1000, toolCalls=3) establishes moving baseline
+    const { episode: epBase } = store.ensureImplicitSession({
+      sessionId: "sess-roi-base",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    store.appendEvents(epBase.episodeId, projectId, [
+      ...Array.from({ length: 3 }, (_, idx) => ({
+        type: "AgentAction" as const,
+        sessionId: epBase.sessionId,
+        turnId: `t-${idx}`,
+        actionId: `a-${idx}`,
+        timestamp: now + idx,
+        actionCategory: "shell" as const,
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:pnpm",
+        paramsRedacted: { command: "pnpm test" }
+      })),
+      {
+        type: "EnvironmentObservation",
+        sessionId: epBase.sessionId,
+        turnId: "t-2",
+        actionId: "a-2",
+        timestamp: now + 10,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "Tests 5 passed (5)",
+        rawTokenCount: 1000
+      }
+    ]);
+    const runner = new ConsolidationRunner({ store, router, config: cfg, syncMirror: false });
+    await runner.consolidateEpisode(epBase.episodeId);
+    const baseline = store.getProjectBaseline(projectId, "code_cli:general");
+    expect(baseline?.sampleCount).toBe(1);
+    expect(baseline?.avgRawTokens).toBe(1000);
+
+    // 2. Episode 2 (L1 SkillDispatch, rawTokens=400 < 1000) -> credits real baseline residual 600!
+    const { episode: epGood } = store.ensureImplicitSession({
+      sessionId: "sess-roi-good",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    store.recordIntervention({
+      interventionId: "int_good_l1",
+      episodeId: epGood.episodeId,
+      sessionId: epGood.sessionId,
+      projectId,
+      hostId: "claude-code",
+      assetId: "roi-skill-1",
+      assetVersion: 1,
+      layer: "L1",
+      directiveKind: "SkillDispatch",
+      injectedTokens: 80,
+      tokensSaved: 0,
+      ts: now + 20
+    });
+    store.appendEvents(epGood.episodeId, projectId, [
+      {
+        type: "AgentAction",
+        sessionId: epGood.sessionId,
+        turnId: "t-1",
+        actionId: "a-1",
+        timestamp: now + 21,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:pnpm",
+        paramsRedacted: { command: "pnpm test" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epGood.episodeId,
+        turnId: "t-1",
+        actionId: "a-1",
+        timestamp: now + 22,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "Tests 5 passed (5)",
+        rawTokenCount: 400
+      }
+    ]);
+    await runner.consolidateEpisode(epGood.episodeId);
+    const intsGood = store.listEpisodeInterventions(epGood.episodeId);
+    expect(intsGood[0]?.tokensSaved).toBe(600);
+    expect(intsGood[0]?.outcomeDelta).toBe(1);
+
+    // 2b. Episode with L2 PostFailureRescue + ObservationTransform credits 350 for L2 rescue + actual ObservationTransform tokensSaved
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "roi-l2-gene",
+        projectId,
+        assetType: "strategy_gene",
+        slug: "roi-l2-gene",
+        nicheBucket: "shell:rescue",
+        status: "active",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "strategy_gene",
+          title: "Fix build before test",
+          summary: "Rescue missing build step",
+          triggerCategories: ["shell"],
+          actionPolicy: { mode: "advise", rule: "Build first", verifiedFix: "pnpm build" },
+          verificationContract: { verifierIds: ["cli_code_git"], expectedSignal: "exit 0" }
+        },
+        confidence: 0.9,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_l2_gene" }
+    );
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "roi-l2-filter",
+        projectId,
+        assetType: "runtime_plugin",
+        slug: "roi-l2-filter",
+        nicheBucket: "plugin:shell",
+        status: "active",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "runtime_plugin",
+          pluginKind: "observation_filter",
+          title: "Trim noise",
+          description: "Trim verbose logs",
+          targetActionCategories: ["shell"],
+          matchRule: { minOutputTokens: 600 },
+          filterPipeline: [{ op: "strip_ansi" }]
+        },
+        confidence: 0.9,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_l2_filter" }
+    );
+    const { episode: epL2 } = store.ensureImplicitSession({
+      sessionId: "sess-roi-l2",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    store.recordIntervention({
+      interventionId: "int_l2_rescue",
+      episodeId: epL2.episodeId,
+      sessionId: epL2.sessionId,
+      projectId,
+      hostId: "claude-code",
+      assetId: "roi-l2-gene",
+      assetVersion: 1,
+      layer: "L2",
+      directiveKind: "PostFailureRescue",
+      injectedTokens: 40,
+      tokensSaved: 0,
+      ts: now + 30
+    });
+    store.recordIntervention({
+      interventionId: "int_l2_transform",
+      episodeId: epL2.episodeId,
+      sessionId: epL2.sessionId,
+      projectId,
+      hostId: "claude-code",
+      assetId: "roi-l2-filter",
+      assetVersion: 1,
+      layer: "L2",
+      directiveKind: "ObservationTransform",
+      injectedTokens: 30,
+      tokensSaved: 820,
+      ts: now + 31
+    });
+    store.appendEvents(epL2.episodeId, projectId, [
+      {
+        type: "AgentAction",
+        sessionId: epL2.sessionId,
+        turnId: "t-1",
+        actionId: "a-1",
+        timestamp: now + 32,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:pnpm",
+        paramsRedacted: { command: "pnpm test" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epL2.sessionId,
+        turnId: "t-1",
+        actionId: "a-1",
+        timestamp: now + 33,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "Tests 5 passed (5)",
+        rawTokenCount: 500
+      }
+    ]);
+    await runner.consolidateEpisode(epL2.episodeId);
+    const intsL2 = store.listEpisodeInterventions(epL2.episodeId);
+    expect(intsL2.find((i) => i.assetId === "roi-l2-gene")?.tokensSaved).toBe(350);
+    expect(intsL2.find((i) => i.assetId === "roi-l2-filter")?.tokensSaved).toBe(820);
+
+    // 3. Two negative-transfer episodes (baseline sampleCount >= 3 AND rawTokens > avg * 2.0 AND toolCalls >= avg + 5) -> recordAssetNegativeTransfer + pruneNegativeTransferAssets
+    for (let k = 0; k < 2; k++) {
+      const { episode: epNeg } = store.ensureImplicitSession({
+        sessionId: `sess-roi-neg-${k}`,
+        projectId,
+        hostId: "claude-code",
+        policyKey: pk
+      });
+      store.recordIntervention({
+        interventionId: `int_neg_${k}`,
+        episodeId: epNeg.episodeId,
+        sessionId: epNeg.sessionId,
+        projectId,
+        hostId: "claude-code",
+        assetId: "roi-skill-1",
+        assetVersion: 1,
+        layer: "L1",
+        directiveKind: "SkillDispatch",
+        injectedTokens: 120,
+        tokensSaved: 0,
+        ts: now + 40 + k
+      });
+      store.appendEvents(epNeg.episodeId, projectId, [
+        ...Array.from({ length: 10 }, (_, idx) => ({
+          type: "AgentAction" as const,
+          sessionId: epNeg.sessionId,
+          turnId: `t-${idx}`,
+          actionId: `a-${idx}`,
+          timestamp: now + 50 + idx,
+          actionCategory: "shell" as const,
+          hostToolName: "Bash",
+          canonicalAction: "shell.exec:pnpm",
+          paramsRedacted: { command: "pnpm test" }
+        })),
+        {
+          type: "EnvironmentObservation",
+          sessionId: epNeg.sessionId,
+          turnId: "t-9",
+          actionId: "a-9",
+          timestamp: now + 70,
+          status: "ok",
+          exitCode: 0,
+          outputSnippetRedacted: "Tests 5 passed (5)",
+          rawTokenCount: 3000
+        }
+      ]);
+      await runner.consolidateEpisode(epNeg.episodeId);
+    }
+    expect(store.getAsset("roi-skill-1")?.negativeTransferCount).toBe(2);
+
+    // Seed an ignored active skill (totalRuns >= 3, followRatio < 0.35) & pinned asset
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "ignored-skill-1",
+        projectId,
+        assetType: "procedural_skill",
+        slug: "ignored-skill",
+        nicheBucket: "skill:other",
+        status: "active",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "procedural_skill",
+          name: "Ignored Skill",
+          slug: "ignored-skill",
+          description: "Skill that agents keep skipping",
+          whenToUse: ["Always"],
+          steps: [
+            { stepId: "step_1", order: 1, title: "Step 1", instruction: "Run step 1", matchHints: ["pnpm"], required: true },
+            { stepId: "step_2", order: 2, title: "Step 2", instruction: "Run step 2", matchHints: ["pnpm"], required: true }
+          ],
+          verificationChecklist: ["ok"],
+          coverageStats: {
+            totalRuns: 4,
+            stepMetrics: {
+              step_1: { followed: 1, skipped: 3, failed: 0 },
+              step_2: { followed: 0, skipped: 4, failed: 0 }
+            }
+          }
+        },
+        confidence: 0.85,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_ignored" }
+    );
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "pinned-gene-safe",
+        projectId,
+        assetType: "strategy_gene",
+        slug: "pinned-gene",
+        nicheBucket: "shell:build",
+        status: "proven",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "strategy_gene",
+          title: "Pinned Gene",
+          summary: "Pinned asset stays untouched by pruner",
+          triggerCategories: ["shell"],
+          actionPolicy: { mode: "advise", rule: "Keep pinned", verifiedFix: "Stay pinned" },
+          verificationContract: { verifierIds: ["cli_code_git"], expectedSignal: "exit 0" }
+        },
+        confidence: 0.95,
+        negativeTransferCount: 5,
+        pinned: true,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_pinned" }
+    );
+
+    const pruneRes = pruneNegativeTransferAssets(store, projectId);
+    expect(pruneRes.demotedIds).toContain("roi-skill-1");
+    expect(pruneRes.demotedIds).toContain("ignored-skill-1");
+    expect(pruneRes.demotedIds).not.toContain("pinned-gene-safe");
+    expect(store.getAsset("roi-skill-1")?.status).toBe("active");
+    expect(store.getAsset("ignored-skill-1")?.status).toBe("suspect");
+    expect(store.getAsset("pinned-gene-safe")?.status).toBe("proven");
+
+    // 4. RoVeRSI: active -> proven promotes strategy_gene to block_recommended; proven -> scripted_tool at 3 hits >= 90%
+    const genePromo = DualLayerAssetSchema.parse({
+      assetId: "gene-promo-block",
+      projectId,
+      assetType: "strategy_gene",
+      slug: "promo-block-gene",
+      nicheBucket: "shell:promo",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "strategy_gene",
+        title: "Avoid raw vitest without build",
+        summary: "Always build before vitest",
+        triggerCategories: ["shell"],
+        commandOrActionPatterns: ['(?:^|")vitest run'],
+        actionPolicy: { mode: "advise", rule: "Build first", verifiedFix: "pnpm build && vitest run" },
+        verificationContract: { verifierIds: ["cli_code_git"], expectedSignal: "exit 0" }
+      },
+      confidence: 0.9,
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(genePromo, { changeReason: "seed_promo_gene" });
+    recordOutcomeAndTransition(store, genePromo.assetId, { succeeded: true, tokensSaved: 350 });
+    recordOutcomeAndTransition(store, genePromo.assetId, { succeeded: true, tokensSaved: 350 });
+    const geneProven = recordOutcomeAndTransition(store, genePromo.assetId, {
+      succeeded: true,
+      tokensSaved: 350
+    });
+    expect(geneProven?.nextStatus).toBe("proven");
+    expect(
+      geneProven?.asset.portableCore.kind === "strategy_gene" &&
+        geneProven.asset.portableCore.actionPolicy.mode
+    ).toBe("block_recommended");
+
+    const skillToolPromo = DualLayerAssetSchema.parse({
+      assetId: "skill-tool-promo",
+      projectId,
+      assetType: "procedural_skill",
+      slug: "promo-script-tool",
+      nicheBucket: "skill:promo",
+      status: "proven",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "procedural_skill",
+        name: "Check Node",
+        slug: "promo-script-tool",
+        description: "Verify Node version deterministically",
+        whenToUse: ["Before build"],
+        steps: [
+          { stepId: "step_1", order: 1, title: "Node", instruction: "Run node --version", matchHints: ["node"], required: true },
+          { stepId: "step_2", order: 2, title: "Confirm", instruction: "Check output", matchHints: ["node"], required: true }
+        ],
+        verificationChecklist: ["exit 0"],
+        scriptedToolSpec: {
+          toolName: "rsion_tool_check_node",
+          description: "Run node --version",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          runnerType: "argv_command",
+          argvTemplate: ["node", "--version"],
+          timeoutMs: 5000
+        }
+      },
+      hitCount: 2,
+      successCount: 2,
+      failCount: 0,
+      confidence: 0.95,
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(skillToolPromo, { changeReason: "seed_tool_promo" });
+    const toolRes = recordOutcomeAndTransition(store, skillToolPromo.assetId, {
+      succeeded: true,
+      tokensSaved: 200
+    });
+    expect(toolRes?.nextStatus).toBe("scripted_tool");
+
+    // 5. Meta-RSI weights negative-transfer interventions toward higher statusWeight
+    const metaEval = evaluateMetaPolicyShadowReplay({
+      store,
+      component: "retriever",
+      candidateConfig: { bm25Weight: 0.1, statusWeight: 0.65, confidenceWeight: 0.25, recencyWeight: 0.0 },
+      projectId,
+      minPromotionGain: 0.01
+    });
+    expect(metaEval.improverGain).toBeGreaterThan(0);
+    expect(metaEval.promoted).toBe(true);
+  });
+
+  it("enforces Counterfactual Gate 5 bloat penalty, advise/block over-triggers, and ObservationFilter error/ROI replay", () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const projectId = "git:github.com/org/gate5-counterfactual";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+
+    const { episode: cleanEp } = store.ensureImplicitSession({
+      sessionId: "sess-g5-clean",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    const passOutcome = {
+      type: "ExternalOutcome" as const,
+      sessionId: cleanEp.sessionId,
+      episodeId: cleanEp.episodeId,
+      verifierId: "cli_code_git",
+      outcome: "verified_pass" as const,
+      confidence: 0.95,
+      evidence: {},
+      timestamp: now
+    };
+    const cleanEvents: CanonicalEvent[] = [
+      {
+        type: "AgentAction",
+        sessionId: cleanEp.sessionId,
+        turnId: "t-1",
+        actionId: "a-1",
+        timestamp: now,
+        actionCategory: "file_write",
+        hostToolName: "Edit",
+        canonicalAction: "file.edit",
+        paramsRedacted: { path: "src/handlers/create-user.mjs" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: cleanEp.sessionId,
+        turnId: "t-1",
+        actionId: "a-1",
+        timestamp: now + 1,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "Saved src/handlers/create-user.mjs",
+        rawTokenCount: 20
+      }
+    ];
+
+    // 1. Token bloat penalty drops empty-replay score below 0
+    const bloatedSkill = DualLayerAssetSchema.parse({
+      assetId: "bloated-skill-1",
+      projectId,
+      assetType: "procedural_skill",
+      slug: "bloated-skill",
+      nicheBucket: "skill:bloat",
+      status: "candidate",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "procedural_skill",
+        name: "Bloated Skill",
+        slug: "bloated-skill",
+        description: "Overly verbose multi-step guide",
+        whenToUse: ["Always"],
+        steps: Array.from({ length: 12 }, (_, idx) => ({
+          stepId: `step_${idx + 1}`,
+          order: idx + 1,
+          title: `Step ${idx + 1}`,
+          instruction: "Repeat verbose boilerplate instructions across every module ".repeat(8),
+          matchHints: ["file.edit"],
+          required: true
+        })),
+        verificationChecklist: ["ok"]
+      },
+      confidence: 0.85,
+      evidenceEpisodeIds: [cleanEp.episodeId],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    const bloatGate = evaluateAdmissionGates(store, bloatedSkill, {
+      sourceEpisodePolicyKeys: [pk],
+      sourceExternalOutcomes: [passOutcome],
+      historicalReplayEpisodes: []
+    });
+    expect(bloatGate.admitted).toBe(false);
+    expect(bloatGate.reasonCode).toBe("GATE5_PREDECESSOR_REGRESSION");
+
+    // 2. Advise gene matching clean passing episode actions is penalized & rejected when score <= 0
+    const overTriggerAdviseGene = DualLayerAssetSchema.parse({
+      assetId: "advise-overtrigger",
+      projectId,
+      assetType: "strategy_gene",
+      slug: "overtrigger-advise",
+      nicheBucket: "file_write:handlers",
+      status: "candidate",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "strategy_gene",
+        title: "Avoid creating handler",
+        summary: "Overly broad pattern matching positive workflow step",
+        triggerCategories: ["file_write"],
+        commandOrActionPatterns: ["src/handlers/"],
+        errorSignatures: ["file_write:nonexistent"],
+        actionPolicy: { mode: "advise", rule: "Careful with handlers", verifiedFix: "Check handlers" },
+        verificationContract: { verifierIds: ["cli_code_git"], expectedSignal: "exit 0" }
+      },
+      confidence: 0.9,
+      evidenceEpisodeIds: [cleanEp.episodeId],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    const adviseGate = evaluateAdmissionGates(store, overTriggerAdviseGene, {
+      sourceEpisodePolicyKeys: [pk],
+      sourceExternalOutcomes: [passOutcome],
+      historicalReplayEpisodes: [
+        { episodeId: cleanEp.episodeId, events: cleanEvents, outcomes: [passOutcome] }
+      ]
+    });
+    expect(adviseGate.admitted).toBe(false);
+    expect(adviseGate.reasonCode).toBe("GATE5_PREDECESSOR_REGRESSION");
+
+    // 3. ObservationFilter that strips ERROR signal or saves < 100 tokens is rejected by Gate 5!
+    const noisyWithError = [
+      ...Array.from({ length: 60 }, (_, i) => `[TRACE] worker heartbeat ${i}`),
+      "ERROR: critical failure in pipeline",
+      ...Array.from({ length: 40 }, (_, i) => `[TRACE] worker tail ${i}`)
+    ].join("\n");
+    const noisyEvents: CanonicalEvent[] = [
+      {
+        type: "AgentAction",
+        sessionId: "sess-g5-noise",
+        turnId: "t-1",
+        actionId: "a-1",
+        timestamp: now,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:npm",
+        paramsRedacted: { command: "npm run diagnose" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: "sess-g5-noise",
+        turnId: "t-1",
+        actionId: "a-1",
+        timestamp: now + 1,
+        status: "error",
+        exitCode: 1,
+        outputSnippetRedacted: noisyWithError,
+        rawTokenCount: 1500
+      }
+    ];
+
+    const errorStrippingFilter = DualLayerAssetSchema.parse({
+      assetId: "plug-strip-error",
+      projectId,
+      assetType: "runtime_plugin",
+      slug: "bad-strip-error",
+      nicheBucket: "plugin:shell",
+      status: "candidate",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "runtime_plugin",
+        pluginKind: "observation_filter",
+        title: "Drops ERROR lines",
+        description: "Accidentally strips ERROR lines",
+        targetActionCategories: ["shell"],
+        matchRule: { minOutputTokens: 600 },
+        filterPipeline: [{ op: "drop_lines_matching", pattern: "ERROR" }]
+      },
+      confidence: 0.9,
+      evidenceEpisodeIds: [cleanEp.episodeId],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    expect(
+      evaluateAdmissionGates(store, errorStrippingFilter, {
+        sourceEpisodePolicyKeys: [pk],
+        sourceExternalOutcomes: [passOutcome],
+        historicalReplayEpisodes: [{ episodeId: "ep-noise", events: noisyEvents, outcomes: [passOutcome] }]
+      }).reasonCode
+    ).toBe("GATE5_PREDECESSOR_REGRESSION");
+
+    const lowSavingsFilter = DualLayerAssetSchema.parse({
+      assetId: "plug-low-savings",
+      projectId,
+      assetType: "runtime_plugin",
+      slug: "low-savings-filter",
+      nicheBucket: "plugin:shell",
+      status: "candidate",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "runtime_plugin",
+        pluginKind: "observation_filter",
+        title: "No-op strip ansi filter",
+        description: "Saves 0 tokens on non-ANSI trace logs",
+        targetActionCategories: ["shell"],
+        matchRule: { minOutputTokens: 600 },
+        filterPipeline: [{ op: "strip_ansi" }]
+      },
+      confidence: 0.9,
+      evidenceEpisodeIds: [cleanEp.episodeId],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    expect(
+      evaluateAdmissionGates(store, lowSavingsFilter, {
+        sourceEpisodePolicyKeys: [pk],
+        sourceExternalOutcomes: [passOutcome],
+        historicalReplayEpisodes: [{ episodeId: "ep-noise", events: noisyEvents, outcomes: [passOutcome] }]
+      }).reasonCode
+    ).toBe("GATE5_PREDECESSOR_REGRESSION");
+
+    // Good filter keeping ERROR and dropping [TRACE] passes Gate 5!
+    const goodFilter = DualLayerAssetSchema.parse({
+      assetId: "plug-good-trace",
+      projectId,
+      assetType: "runtime_plugin",
+      slug: "good-trace-filter",
+      nicheBucket: "plugin:shell",
+      status: "candidate",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "runtime_plugin",
+        pluginKind: "observation_filter",
+        title: "Drop [TRACE] keep ERROR",
+        description: "Drops [TRACE] lines while preserving ERROR signals",
+        targetActionCategories: ["shell"],
+        matchRule: { minOutputTokens: 600 },
+        filterPipeline: [
+          { op: "drop_lines_matching", pattern: "^\\[TRACE\\]" },
+          { op: "keep_head_tail_lines", head: 15, tail: 20 }
+        ]
+      },
+      confidence: 0.9,
+      evidenceEpisodeIds: [cleanEp.episodeId],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    expect(
+      evaluateAdmissionGates(store, goodFilter, {
+        sourceEpisodePolicyKeys: [pk],
+        sourceExternalOutcomes: [passOutcome],
+        historicalReplayEpisodes: [{ episodeId: "ep-noise", events: noisyEvents, outcomes: [passOutcome] }]
+      }).admitted
+    ).toBe(true);
+  });
+
+  it("keeps distinct pitfalls separate and merges strategy_gene signatures/patterns instead of overwriting on slug collision", async () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const cfg = makeMockConfig();
+    const router = makeRouterFromConfig(cfg, store);
+    const projectId = "git:github.com/org/distinct-genes";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+
+    const { episode: epShell } = store.ensureImplicitSession({
+      sessionId: "sess-g1",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    store.appendEvents(epShell.episodeId, projectId, [
+      {
+        type: "AgentAction",
+        sessionId: epShell.sessionId,
+        turnId: "t-1",
+        actionId: "a-1",
+        timestamp: now,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:vitest",
+        paramsRedacted: { command: "vitest run" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epShell.sessionId,
+        turnId: "t-1",
+        actionId: "a-1",
+        timestamp: now + 1,
+        status: "error",
+        exitCode: 1,
+        errorSignature: computeErrorSignature("ERR_MODULE_NOT_FOUND dist/index.js", "shell"),
+        outputSnippetRedacted: "ERR_MODULE_NOT_FOUND dist/index.js",
+        rawTokenCount: 30
+      },
+      {
+        type: "AgentAction",
+        sessionId: epShell.sessionId,
+        turnId: "t-2",
+        actionId: "a-2",
+        timestamp: now + 2,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:pnpm",
+        paramsRedacted: { command: "pnpm build && vitest run" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epShell.sessionId,
+        turnId: "t-2",
+        actionId: "a-2",
+        timestamp: now + 3,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "Tests 5 passed (5)",
+        rawTokenCount: 20
+      }
+    ]);
+
+    const { episode: epSql } = store.ensureImplicitSession({
+      sessionId: "sess-g2",
+      projectId,
+      hostId: "mcp-gateway",
+      policyKey: pk
+    });
+    store.appendEvents(epSql.episodeId, projectId, [
+      {
+        type: "AgentAction",
+        sessionId: epSql.sessionId,
+        turnId: "t-1",
+        actionId: "s-1",
+        timestamp: now + 10,
+        actionCategory: "sql",
+        hostToolName: "postgres_query",
+        canonicalAction: "sql.query",
+        paramsRedacted: { sql: "SELECT * FROM users" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epSql.sessionId,
+        turnId: "t-1",
+        actionId: "s-1",
+        timestamp: now + 11,
+        status: "error",
+        errorSignature: computeErrorSignature('relation "users" does not exist', "sql"),
+        outputSnippetRedacted: 'ERROR: relation "users" does not exist',
+        rawTokenCount: 25
+      },
+      {
+        type: "AgentAction",
+        sessionId: epSql.sessionId,
+        turnId: "t-2",
+        actionId: "s-2",
+        timestamp: now + 12,
+        actionCategory: "sql",
+        hostToolName: "postgres_query",
+        canonicalAction: "sql.query",
+        paramsRedacted: { sql: "SELECT * FROM app_users" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epSql.sessionId,
+        turnId: "t-2",
+        actionId: "s-2",
+        timestamp: now + 13,
+        status: "ok",
+        outputSnippetRedacted: '[{"id":1}]',
+        rawTokenCount: 20
+      }
+    ]);
+
+    const runner = new ConsolidationRunner({ store, router, config: cfg, syncMirror: false });
+    await runner.consolidateEpisode(epShell.episodeId);
+    await runner.consolidateEpisode(epSql.episodeId);
+
+    const genes = store.listAssets({ projectId, assetType: "strategy_gene" });
+    expect(genes).toHaveLength(2);
+    const allSigs = genes.flatMap((g) =>
+      g.portableCore.kind === "strategy_gene" ? g.portableCore.errorSignatures : []
+    );
+    expect(allSigs).toContain(computeErrorSignature("ERR_MODULE_NOT_FOUND dist/index.js", "shell"));
+    expect(allSigs).toContain(computeErrorSignature('relation "users" does not exist', "sql"));
+
+    // Explicit slug collision merges prior errorSignatures & commandOrActionPatterns instead of wiping
+    const firstSlug = genes[0]!.slug;
+    const collisionRouter = makeRouterFromConfig(cfg, store, {
+      forceOutput: {
+        reflect_plan: {
+          genes: [
+            {
+              slug: firstSlug,
+              nicheDomainTag: "build_test",
+              title: "Updated failure pattern",
+              summary: "Second signature sharing the same gene slug.",
+              triggerCategories: ["shell"],
+              triggerKeywords: ["build"],
+              commandOrActionPatterns: ['(?:^|")node broken\\.js'],
+              errorSignatures: ["shell:cafebabecafebabe"],
+              symptom: "Missing generated file",
+              rootCause: "Build step skipped",
+              deadEnds: ["Retrying node broken.js"],
+              actionMode: "advise",
+              rule: "Build before running node",
+              verifiedFix: "Run pnpm build first",
+              suggestedCommand: "pnpm build",
+              expectedSignal: "exit 0",
+              scopePathPatterns: [],
+              isHostOverlayOnly: false,
+              hostOverlayGuardrails: [],
+              confidence: 0.9
+            }
+          ],
+          playbookEntries: [],
+          filterPlugin: null,
+          skillAction: "none",
+          targetSkillSlug: null,
+          skillRationale: "No skill"
+        }
+      }
+    });
+    const { episode: epCollide } = store.ensureImplicitSession({
+      sessionId: "sess-g3",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    store.appendEvents(epCollide.episodeId, projectId, [
+      {
+        type: "AgentAction",
+        sessionId: epCollide.sessionId,
+        turnId: "t-1",
+        actionId: "c-1",
+        timestamp: now + 20,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:node",
+        paramsRedacted: { command: "node broken.js" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epCollide.sessionId,
+        turnId: "t-1",
+        actionId: "c-1",
+        timestamp: now + 21,
+        status: "error",
+        exitCode: 1,
+        errorSignature: "shell:cafebabecafebabe",
+        outputSnippetRedacted: "Cannot find module",
+        rawTokenCount: 20
+      },
+      {
+        type: "AgentAction",
+        sessionId: epCollide.sessionId,
+        turnId: "t-2",
+        actionId: "c-2",
+        timestamp: now + 22,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:pnpm",
+        paramsRedacted: { command: "pnpm build && node ok.js" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epCollide.sessionId,
+        turnId: "t-2",
+        actionId: "c-2",
+        timestamp: now + 23,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "ok",
+        rawTokenCount: 10
+      }
+    ]);
+    const collideRunner = new ConsolidationRunner({ store, router: collisionRouter, config: cfg, syncMirror: false });
+    await collideRunner.consolidateEpisode(epCollide.episodeId);
+
+    const merged = store.getAssetBySlug(projectId, firstSlug, "strategy_gene")!;
+    expect(merged.version).toBe(2);
+    expect(merged.portableCore.kind === "strategy_gene" && merged.portableCore.errorSignatures).toContain(
+      "shell:cafebabecafebabe"
+    );
+    expect(
+      merged.portableCore.kind === "strategy_gene" &&
+        merged.portableCore.errorSignatures.length
+    ).toBeGreaterThanOrEqual(2);
+  });
+
+  it("enforces Fix Wave Bugs A, B, E, F across baseline buckets, filter replay, block_recommended downgrade, skill create precedence, and PinPatch tolerance", async () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const cfg = makeMockConfig();
+    const projectId = "git:github.com/org/fix-wave-abef";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+    store.upsertProject({ projectId, resolverType: "git_repo", driftAnchors: {} });
+
+    // --- Bug A1: subsystem-scoped baseline buckets ---
+    expect(
+      deriveEpisodeBaselineBucket([
+        {
+          type: "UserIntentOrSteering",
+          sessionId: "s",
+          turnId: "t1",
+          timestamp: now,
+          textRedacted: "Add CSV handler in src/handlers/create.mjs"
+        },
+        {
+          type: "AgentAction",
+          sessionId: "s",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: now + 1,
+          actionCategory: "file_write",
+          hostToolName: "Write",
+          canonicalAction: "file.write",
+          paramsRedacted: { file_path: "src/handlers/create.mjs" }
+        },
+        {
+          type: "AgentAction",
+          sessionId: "s",
+          turnId: "t2",
+          actionId: "a2",
+          timestamp: now + 2,
+          actionCategory: "shell",
+          hostToolName: "Bash",
+          canonicalAction: "shell.exec:npm",
+          paramsRedacted: { command: "npm run diagnose" }
+        }
+      ])
+    ).toBe("code_cli:handlers");
+
+    expect(
+      deriveEpisodeBaselineBucket([
+        {
+          type: "AgentAction",
+          sessionId: "s",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: now,
+          actionCategory: "file_write",
+          hostToolName: "Write",
+          canonicalAction: "file.write",
+          paramsRedacted: { file_path: "src/exporters/json.mjs" }
+        }
+      ])
+    ).toBe("code_cli:exporters");
+
+    expect(
+      deriveEpisodeBaselineBucket([
+        {
+          type: "AgentAction",
+          sessionId: "s",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: now,
+          actionCategory: "shell",
+          hostToolName: "Bash",
+          canonicalAction: "shell.exec:npm",
+          paramsRedacted: { command: "npm run diagnose" }
+        }
+      ])
+    ).toBe("code_cli:diagnostics");
+
+    expect(
+      deriveEpisodeBaselineBucket([
+        {
+          type: "AgentAction",
+          sessionId: "s",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: now,
+          actionCategory: "shell",
+          hostToolName: "Bash",
+          canonicalAction: "shell.exec:npm",
+          paramsRedacted: { command: "npm test" }
+        }
+      ])
+    ).toBe("code_cli:general");
+
+    // --- Bug A2: sampleCount < 3 never penalizes passing episode; user_preference protected across runner & pruner ---
+    const l1Skill = DualLayerAssetSchema.parse({
+      assetId: "abef-skill-1",
+      projectId,
+      assetType: "procedural_skill",
+      slug: "abef-handlers-skill",
+      nicheBucket: "skill:handlers",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "procedural_skill",
+        name: "Handlers Workflow",
+        slug: "abef-handlers-skill",
+        description: "Build src/handlers cleanly",
+        whenToUse: ["Modifying src/handlers"],
+        steps: [
+          { stepId: "step_1", order: 1, title: "Write handler", instruction: "Edit src/handlers/index.mjs", matchHints: ["src/handlers"], required: true },
+          { stepId: "step_2", order: 2, title: "Run tests", instruction: "Run npm test", matchHints: ["npm test"], required: true }
+        ],
+        verificationChecklist: ["exit 0"],
+        coverageStats: { totalRuns: 0, stepMetrics: {} }
+      },
+      confidence: 0.9,
+      createdAt: now,
+      updatedAt: now
+    });
+    const userPrefPlaybook = DualLayerAssetSchema.parse({
+      assetId: "abef-user-pref",
+      projectId,
+      assetType: "playbook_delta",
+      slug: "pref-always-strict",
+      nicheBucket: "playbook:conventions",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "playbook_delta",
+        entryKind: "user_preference",
+        section: "preferences",
+        statement: "Prefer strict validation in handlers",
+        rationale: "User asked for strict validation",
+        priority: 70,
+        tokenEstimate: 30
+      },
+      confidence: 0.9,
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(l1Skill, { changeReason: "seed_abef_skill" });
+    store.upsertAsset(userPrefPlaybook, { changeReason: "seed_abef_pref" });
+
+    // Seed 2 samples in code_cli:handlers (below sampleCount >= 3 threshold)
+    store.updateProjectBaseline({ projectId, nicheBucket: "code_cli:handlers", toolCalls: 2, rawTokens: 800, failed: false });
+    store.updateProjectBaseline({ projectId, nicheBucket: "code_cli:handlers", toolCalls: 2, rawTokens: 800, failed: false });
+
+    const baseRouter = makeRouterFromConfig(cfg, store);
+    const runnerA = new ConsolidationRunner({ store, router: baseRouter, config: cfg, syncMirror: false });
+
+    // Bloated passing episode when sampleCount = 2 -> NO negative transfer!
+    const { episode: epUnder3 } = store.ensureImplicitSession({
+      sessionId: "sess-abef-under3",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    store.recordIntervention({
+      interventionId: "int_abef_u3",
+      episodeId: epUnder3.episodeId,
+      sessionId: epUnder3.sessionId,
+      projectId,
+      hostId: "claude-code",
+      assetId: l1Skill.assetId,
+      assetVersion: 1,
+      layer: "L1",
+      directiveKind: "SkillDispatch",
+      injectedTokens: 50,
+      tokensSaved: 0,
+      ts: now + 5
+    });
+    store.appendEvents(epUnder3.episodeId, projectId, [
+      ...Array.from({ length: 8 }, (_, idx) => ({
+        type: "AgentAction" as const,
+        sessionId: epUnder3.sessionId,
+        turnId: `t-${idx}`,
+        actionId: `a-${idx}`,
+        timestamp: now + 10 + idx,
+        actionCategory: (idx === 0 ? "file_write" : "shell") as "file_write" | "shell",
+        hostToolName: idx === 0 ? "Write" : "Bash",
+        canonicalAction: idx === 0 ? "file.write" : "shell.exec:npm",
+        paramsRedacted: idx === 0 ? { file_path: "src/handlers/a.mjs" } : { command: "npm test" }
+      })),
+      {
+        type: "EnvironmentObservation",
+        sessionId: epUnder3.sessionId,
+        turnId: "t-7",
+        actionId: "a-7",
+        timestamp: now + 20,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "Tests 5 passed (5)",
+        rawTokenCount: 3000
+      }
+    ]);
+    await runnerA.consolidateEpisode(epUnder3.episodeId);
+    expect(store.getAsset(l1Skill.assetId)?.negativeTransferCount ?? 0).toBe(0);
+    expect(store.listEpisodeInterventions(epUnder3.episodeId)[0]?.outcomeDelta).toBe(1);
+
+    // Now sampleCount === 3 for code_cli:handlers; bloat triggers negative transfer on skill, NEVER on user_preference
+    const { episode: epPrefProtected } = store.ensureImplicitSession({
+      sessionId: "sess-abef-pref",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    store.recordIntervention({
+      interventionId: "int_abef_pref",
+      episodeId: epPrefProtected.episodeId,
+      sessionId: epPrefProtected.sessionId,
+      projectId,
+      hostId: "claude-code",
+      assetId: userPrefPlaybook.assetId,
+      assetVersion: 1,
+      layer: "L0",
+      directiveKind: "WarmStartPacket",
+      injectedTokens: 30,
+      tokensSaved: 0,
+      ts: now + 30
+    });
+    store.appendEvents(epPrefProtected.episodeId, projectId, [
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        type: "AgentAction" as const,
+        sessionId: epPrefProtected.sessionId,
+        turnId: `t-${idx}`,
+        actionId: `p-${idx}`,
+        timestamp: now + 31 + idx,
+        actionCategory: (idx === 0 ? "file_write" : "shell") as "file_write" | "shell",
+        hostToolName: idx === 0 ? "Write" : "Bash",
+        canonicalAction: idx === 0 ? "file.write" : "shell.exec:npm",
+        paramsRedacted: idx === 0 ? { file_path: "src/handlers/b.mjs" } : { command: "npm test" }
+      })),
+      {
+        type: "EnvironmentObservation",
+        sessionId: epPrefProtected.sessionId,
+        turnId: "t-9",
+        actionId: "p-9",
+        timestamp: now + 45,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "Tests 5 passed (5)",
+        rawTokenCount: 5000
+      }
+    ]);
+    await runnerA.consolidateEpisode(epPrefProtected.episodeId);
+    expect(store.getAsset(userPrefPlaybook.assetId)?.negativeTransferCount ?? 0).toBe(0);
+    expect(store.listEpisodeInterventions(epPrefProtected.episodeId)[0]?.outcomeDelta).toBe(1);
+
+    // Force negativeTransferCount = 3 on user_preference with failCount = 0 -> pruner MUST NOT demote
+    store.recordAssetNegativeTransfer(userPrefPlaybook.assetId);
+    store.recordAssetNegativeTransfer(userPrefPlaybook.assetId);
+    store.recordAssetNegativeTransfer(userPrefPlaybook.assetId);
+    const prunePref = pruneNegativeTransferAssets(store, projectId);
+    expect(prunePref.demotedIds).not.toContain(userPrefPlaybook.assetId);
+    expect(prunePref.archivedIds).not.toContain(userPrefPlaybook.assetId);
+    expect(store.getAsset(userPrefPlaybook.assetId)?.status).toBe("active");
+
+    // --- Bug A3: zero-failure active -> proven even when breakEvenRatio < 1.0 ---
+    const cleanZeroFailGene = DualLayerAssetSchema.parse({
+      assetId: "abef-clean-gene",
+      projectId,
+      assetType: "strategy_gene",
+      slug: "abef-clean-gene",
+      nicheBucket: "shell:clean",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "strategy_gene",
+        title: "Clean gene promotion",
+        summary: "Zero-failure active gene promotes on 3 clean hits",
+        triggerCategories: ["shell"],
+        commandOrActionPatterns: [],
+        actionPolicy: { mode: "advise", rule: "Follow convention", verifiedFix: "Pass check" },
+        verificationContract: { verifierIds: ["cli_code_git"], expectedSignal: "exit 0" }
+      },
+      confidence: 0.9,
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(cleanZeroFailGene, { changeReason: "seed_clean_gene" });
+    recordOutcomeAndTransition(store, cleanZeroFailGene.assetId, { succeeded: true, tokensSaved: 0 });
+    recordOutcomeAndTransition(store, cleanZeroFailGene.assetId, { succeeded: true, tokensSaved: 0 });
+    const cleanPromoted = recordOutcomeAndTransition(store, cleanZeroFailGene.assetId, {
+      succeeded: true,
+      tokensSaved: 0
+    });
+    expect(cleanPromoted?.nextStatus).toBe("proven");
+
+    // --- Bug B1: Gate 5 filter replay anchored canonicalActionRegex + truncated head+tail scaling + error strip rejection ---
+    const anchoredFilter = DualLayerAssetSchema.parse({
+      assetId: "abef-filter-anchored",
+      projectId,
+      assetType: "runtime_plugin",
+      slug: "filter-diag-trace-abef",
+      nicheBucket: "plugin:shell",
+      status: "candidate",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "runtime_plugin",
+        pluginKind: "observation_filter",
+        title: "Drop TRACE noise on npm run diagnose",
+        description: "Drops verbose TRACE heartbeat lines while keeping errors",
+        targetActionCategories: ["shell"],
+        matchRule: {
+          canonicalActionRegex: "^npm run diagnose$",
+          minOutputTokens: 400
+        },
+        filterPipeline: [{ op: "drop_lines_matching", pattern: "^\\[TRACE\\]" }],
+        avgTokensSaved: 1200,
+        falsePositiveCount: 0
+      },
+      confidence: 0.9,
+      evidenceEpisodeIds: [epPrefProtected.episodeId],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+
+    const diagSnippet = [
+      ...Array.from({ length: 12 }, (_, i) => `[TRACE] head tick ${i}`),
+      "...[truncated 6000 chars]...",
+      ...Array.from({ length: 8 }, (_, i) => `[TRACE] tail tick ${i}`),
+      "ERROR [DIAG_CHECKSUM_MISMATCH] expected deadbeef"
+    ].join("\n");
+    const replayForFilter = [
+      {
+        episodeId: "rep-other-noisy",
+        outcomes: [
+          {
+            verifierId: "cli_code_git",
+            outcome: "verified_pass" as const,
+            confidence: 0.9,
+            evidenceRef: "ep",
+            verifiedAt: now
+          }
+        ],
+        events: [
+          {
+            type: "AgentAction" as const,
+            sessionId: "rep-1",
+            turnId: "t1",
+            actionId: "r1",
+            timestamp: now,
+            actionCategory: "shell" as const,
+            hostToolName: "Bash",
+            canonicalAction: "shell.exec:git",
+            paramsRedacted: { command: "git diff" }
+          },
+          {
+            type: "EnvironmentObservation" as const,
+            sessionId: "rep-1",
+            turnId: "t1",
+            actionId: "r1",
+            timestamp: now + 1,
+            status: "ok" as const,
+            exitCode: 0,
+            outputSnippetRedacted: Array.from({ length: 30 }, (_, i) => `diff line ${i} foo bar baz qux`).join("\n"),
+            rawTokenCount: 900
+          }
+        ]
+      },
+      {
+        episodeId: "rep-diag-trunc",
+        outcomes: [
+          {
+            verifierId: "cli_code_git",
+            outcome: "verified_pass" as const,
+            confidence: 0.9,
+            evidenceRef: "ep",
+            verifiedAt: now
+          }
+        ],
+        events: [
+          {
+            type: "AgentAction" as const,
+            sessionId: "rep-2",
+            turnId: "t1",
+            actionId: "r2",
+            timestamp: now,
+            actionCategory: "shell" as const,
+            hostToolName: "Bash",
+            canonicalAction: "shell.exec:npm",
+            paramsRedacted: { command: "npm run diagnose" }
+          },
+          {
+            type: "EnvironmentObservation" as const,
+            sessionId: "rep-2",
+            turnId: "t1",
+            actionId: "r2",
+            timestamp: now + 1,
+            status: "error" as const,
+            exitCode: 1,
+            outputSnippetRedacted: diagSnippet,
+            rawTokenCount: 2000
+          }
+        ]
+      }
+    ];
+    const filterGateOk = evaluateAdmissionGates(store, anchoredFilter, {
+      sourceEpisodePolicyKeys: [pk],
+      sourceExternalOutcomes: replayForFilter[1]!.outcomes,
+      historicalReplayEpisodes: replayForFilter
+    });
+    expect(filterGateOk.admitted).toBe(true);
+
+    const errorStrippingFilter = DualLayerAssetSchema.parse({
+      ...anchoredFilter,
+      assetId: "abef-filter-bad",
+      slug: "filter-bad-strip-error",
+      portableCore: {
+        ...anchoredFilter.portableCore,
+        filterPipeline: [{ op: "drop_lines_matching", pattern: ".*" }]
+      }
+    });
+    const filterGateBad = evaluateAdmissionGates(store, errorStrippingFilter, {
+      sourceEpisodePolicyKeys: [pk],
+      sourceExternalOutcomes: replayForFilter[1]!.outcomes,
+      historicalReplayEpisodes: replayForFilter
+    });
+    expect(filterGateBad.admitted).toBe(false);
+    expect(filterGateBad.verdicts.find((v) => !v.passed)?.reasonCode).toBe("GATE5_PREDECESSOR_REGRESSION");
+
+    // --- Bug B2 & B3 & Bug E: tail error codes preserved in prompt & failureHistory[0].symptom, passing action downgrades block_recommended -> advise, AND skillAction=create runs even when another skill has coverage failure ---
+    const abefRouter = makeRouterFromConfig(cfg, store, {
+      forceOutput: {
+        reflect_plan: {
+          genes: [
+            {
+              slug: "diag-checksum-abef",
+              nicheDomainTag: "diagnose",
+              title: "Verify ledger before diagnose",
+              summary: "Initialize sandbox ledger before running node diagnostic scripts.",
+              triggerCategories: ["shell"],
+              triggerKeywords: ["diagnose"],
+              commandOrActionPatterns: ["node tools/"],
+              errorSignatures: [],
+              symptom: "Diagnostic runner failed with checksum error",
+              rootCause: "Sandbox state missing",
+              deadEnds: ["Re-running diagnose unchanged"],
+              actionMode: "block_recommended",
+              rule: "Initialize sandbox before diagnose",
+              verifiedFix: "Run init-ledger-sandbox.mjs first",
+              suggestedCommand: "node tools/init-ledger-sandbox.mjs --run-tests",
+              expectedSignal: "DIAGNOSTICS_OK",
+              scopePathPatterns: [],
+              isHostOverlayOnly: false,
+              hostOverlayGuardrails: [],
+              confidence: 0.92
+            }
+          ],
+          playbookEntries: [],
+          filterPlugin: null,
+          skillAction: "create",
+          targetSkillSlug: null,
+          skillRationale: "New exporter workflow should be created despite unrelated handler skill skip"
+        },
+        distill_skill: {
+          name: "Exporter Creation Workflow",
+          slug: "exporter-creation-abef",
+          nicheDomainTag: "exporters",
+          description: "Create and verify exporter modules in src/exporters",
+          whenToUse: ["Adding a new exporter under src/exporters"],
+          preconditions: [],
+          steps: [
+            {
+              stepId: "step_exporter",
+              order: 1,
+              title: "Implement exporter",
+              instruction: "Write exporter logic in src/exporters/tsv.mjs",
+              matchHints: ["src/exporters"],
+              expectedCheck: "File created",
+              required: true
+            },
+            {
+              stepId: "step_verify",
+              order: 2,
+              title: "Verify exporter",
+              instruction: "Run npm run diagnose to verify outputs",
+              matchHints: ["diagnose"],
+              expectedCheck: "DIAGNOSTICS_OK",
+              required: true
+            }
+          ],
+          antiPatterns: [],
+          verificationChecklist: ["DIAGNOSTICS_OK"],
+          scriptedTool: null,
+          confidence: 0.9
+        }
+      }
+    });
+    const { episode: epAbefStage2 } = store.ensureImplicitSession({
+      sessionId: "sess-abef-stage2",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    const longDiagFailure = `${"x".repeat(280)}\nERROR [DIAG_CHECKSUM_MISMATCH] ledger hash wrong`;
+    store.appendEvents(epAbefStage2.episodeId, projectId, [
+      {
+        type: "InterventionTelemetry",
+        sessionId: epAbefStage2.sessionId,
+        turnId: "t-0",
+        timestamp: now + 90,
+        interventionId: "int_abef_unrelated_skip",
+        assetId: l1Skill.assetId,
+        assetVersion: 1,
+        layer: "L1",
+        injectedTokens: 50,
+        coverageSteps: [{ stepId: "step_1", state: "skipped" }]
+      },
+      {
+        type: "AgentAction",
+        sessionId: epAbefStage2.sessionId,
+        turnId: "t-1",
+        actionId: "b-1",
+        timestamp: now + 91,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:node",
+        paramsRedacted: { command: "node tools/diagnose.mjs" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epAbefStage2.sessionId,
+        turnId: "t-1",
+        actionId: "b-1",
+        timestamp: now + 92,
+        status: "error",
+        exitCode: 1,
+        errorSignature: "shell:diag0001deadbeef",
+        outputSnippetRedacted: longDiagFailure,
+        rawTokenCount: 150
+      },
+      {
+        type: "AgentAction",
+        sessionId: epAbefStage2.sessionId,
+        turnId: "t-2",
+        actionId: "b-2",
+        timestamp: now + 93,
+        actionCategory: "file_write",
+        hostToolName: "Write",
+        canonicalAction: "file.write",
+        paramsRedacted: { file_path: "src/exporters/tsv.mjs" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epAbefStage2.sessionId,
+        turnId: "t-2",
+        actionId: "b-2",
+        timestamp: now + 94,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "wrote exporter",
+        rawTokenCount: 10
+      },
+      {
+        type: "AgentAction",
+        sessionId: epAbefStage2.sessionId,
+        turnId: "t-3",
+        actionId: "b-3",
+        timestamp: now + 95,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:node",
+        paramsRedacted: { command: "node tools/diagnose.mjs --fixed" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epAbefStage2.sessionId,
+        turnId: "t-3",
+        actionId: "b-3",
+        timestamp: now + 96,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "DIAGNOSTICS_OK",
+        rawTokenCount: 20
+      },
+      {
+        type: "AgentAction",
+        sessionId: epAbefStage2.sessionId,
+        turnId: "t-4",
+        actionId: "b-4",
+        timestamp: now + 97,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:npm",
+        paramsRedacted: { command: "npm test" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epAbefStage2.sessionId,
+        turnId: "t-4",
+        actionId: "b-4",
+        timestamp: now + 98,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "Tests 5 passed (5)",
+        rawTokenCount: 20
+      }
+    ]);
+
+    const runnerB = new ConsolidationRunner({ store, router: abefRouter, config: cfg, syncMirror: false });
+    await runnerB.consolidateEpisode(epAbefStage2.episodeId);
+
+    // Tail error code survived into reflect_plan prompt and gene failureHistory[0].symptom
+    const planInv = abefRouter.getMockProvider().invocations.find((i) => i.operation === "reflect_plan");
+    expect(planInv?.userPrompt).toContain("DIAG_CHECKSUM_MISMATCH");
+    const createdGene = store.getAssetBySlug(projectId, "diag-checksum-abef", "strategy_gene");
+    expect(createdGene).toBeDefined();
+    expect(createdGene?.portableCore.kind).toBe("strategy_gene");
+    if (createdGene?.portableCore.kind === "strategy_gene") {
+      // Downgraded from block_recommended -> advise because `node tools/` matched passing b-3!
+      expect(createdGene.portableCore.actionPolicy.mode).toBe("advise");
+      expect(createdGene.portableCore.failureHistory[0]?.symptom).toContain("DIAG_CHECKSUM_MISMATCH");
+    }
+
+    // Bug E: Stage 2 created new skill despite unrelated l1Skill coverage failure!
+    expect(abefRouter.getMockProvider().invocations.some((i) => i.operation === "distill_skill")).toBe(true);
+    const createdSkill = store.getAssetBySlug(projectId, "exporter-creation-abef", "procedural_skill");
+    expect(createdSkill).toBeDefined();
+
+    // --- Bug F: PinPatch tolerance (score within -0.15 of predecessor passes when regressions === 0, >0.15 rejects) ---
+    const predSkill = DualLayerAssetSchema.parse({
+      assetId: "abef-pred-skill",
+      projectId,
+      assetType: "procedural_skill",
+      slug: "abef-pred-skill",
+      nicheBucket: "skill:patch",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "procedural_skill",
+        name: "Pred Skill",
+        slug: "abef-pred-skill",
+        description: "Baseline skill within bloat threshold",
+        whenToUse: ["Repairing"],
+        steps: [
+          { stepId: "step_1", order: 1, title: "Step 1", instruction: "Run pnpm test", matchHints: ["pnpm"], required: true },
+          { stepId: "step_2", order: 2, title: "Step 2", instruction: "Verify green", matchHints: ["pnpm"], required: true }
+        ],
+        verificationChecklist: ["exit 0"]
+      },
+      confidence: 0.9,
+      evidenceEpisodeIds: [epAbefStage2.episodeId],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    // Add extra step text just above 450 tokens (~565 tokens -> bloatPenalty ~0.092 <= 0.15 tolerance)
+    const repairedSkill = DualLayerAssetSchema.parse({
+      ...predSkill,
+      version: 2,
+      portableCore: {
+        ...(predSkill.portableCore.kind === "procedural_skill" ? predSkill.portableCore : ({} as never)),
+        steps: [1, 2, 3].map((order) => ({
+          stepId: `step_${order}`,
+          order,
+          title: `Step ${order}`,
+          instruction: `Run pnpm test cleanly ${"detail ".repeat(95)}`,
+          matchHints: ["pnpm"],
+          required: true
+        }))
+      }
+    });
+    const gateOutcomes = [
+      {
+        verifierId: "cli_code_git",
+        outcome: "verified_pass" as const,
+        confidence: 0.9,
+        evidenceRef: epAbefStage2.episodeId,
+        verifiedAt: now
+      }
+    ];
+    const patchWithinTol = evaluateAdmissionGates(store, repairedSkill, {
+      predecessor: predSkill,
+      isDriftOrPatchRepair: true,
+      sourceEpisodePolicyKeys: [pk],
+      sourceExternalOutcomes: gateOutcomes,
+      historicalReplayEpisodes: []
+    });
+    expect(patchWithinTol.admitted).toBe(true);
+    expect(patchWithinTol.assignedStatus).toBe("active");
+
+    const overlyBloatedPatch = DualLayerAssetSchema.parse({
+      ...repairedSkill,
+      portableCore: {
+        ...(repairedSkill.portableCore.kind === "procedural_skill" ? repairedSkill.portableCore : ({} as never)),
+        steps: [1, 2, 3, 4, 5, 6].map((order) => ({
+          stepId: `step_${order}`,
+          order,
+          title: `Step ${order}`,
+          instruction: `Bloated redundant step ${"detail ".repeat(95)}`,
+          matchHints: ["pnpm"],
+          required: true
+        }))
+      }
+    });
+    const patchOverTol = evaluateAdmissionGates(store, overlyBloatedPatch, {
+      predecessor: predSkill,
+      isDriftOrPatchRepair: true,
+      sourceEpisodePolicyKeys: [pk],
+      sourceExternalOutcomes: gateOutcomes,
+      historicalReplayEpisodes: []
+    });
+    expect(patchOverTol.admitted).toBe(false);
+    expect(patchOverTol.verdicts.find((v) => !v.passed)?.reasonCode).toBe("GATE5_PREDECESSOR_REGRESSION");
+  });
+
+  it("Wave 4 blockers: clamps scriptedTool timeoutMs=60000, unanchors shell canonicalActionRegex, supports multiline ^\\[TRACE\\], and blocks advise->block_recommended promotion when passing actions match", async () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const cfg = makeMockConfig();
+    const projectId = "git:github.com/org/wave4-blockers";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+    store.upsertProject({ projectId, resolverType: "git_repo", driftAnchors: {} });
+
+    // 1. Blocker 1: distillContrastiveSkill accepts wire timeoutMs=60000 and clamps scriptedToolSpec.timeoutMs to 30000
+    const clampRouter = makeRouterFromConfig(cfg, store, {
+      forceOutput: {
+        distill_skill: {
+          name: "Verify Manifest Build",
+          slug: "verify-manifest-build",
+          nicheDomainTag: "diagnostics",
+          description: "Rebuild manifest and run diagnostics",
+          whenToUse: ["Before running npm run diagnose"],
+          preconditions: [],
+          steps: [
+            {
+              stepId: "step_rebuild",
+              order: 1,
+              title: "Rebuild manifest",
+              instruction: "Run node tools/env/rebuild-manifest.mjs first",
+              matchHints: ["rebuild-manifest.mjs"],
+              expectedCheck: "Manifest built",
+              required: true
+            },
+            {
+              stepId: "step_diag",
+              order: 2,
+              title: "Run diagnostics",
+              instruction: "Run npm run diagnose",
+              matchHints: ["diagnose"],
+              expectedCheck: "DIAGNOSTICS_OK",
+              required: true
+            }
+          ],
+          antiPatterns: ["Running npm run diagnose without manifest rebuild"],
+          verificationChecklist: ["DIAGNOSTICS_OK"],
+          scriptedTool: {
+            toolName: "rsion_tool_rebuild_manifest",
+            description: "Run manifest rebuild script deterministically",
+            argvTemplate: ["node", "tools/env/rebuild-manifest.mjs"],
+            timeoutMs: 60000
+          },
+          confidence: 0.91
+        }
+      }
+    });
+    const clampBundle = {
+      episodeId: "ep-w4-clamp",
+      projectId,
+      sessionId: "sess-w4-clamp",
+      hostId: "claude-code",
+      scope: { projectId, resolverType: "git_repo" as const, driftAnchors: {} },
+      policyKey: pk,
+      events: [
+        {
+          type: "AgentAction" as const,
+          sessionId: "sess-w4-clamp",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: now,
+          actionCategory: "shell" as const,
+          hostToolName: "Bash",
+          canonicalAction: "shell.exec:node",
+          paramsRedacted: { command: "node tools/env/rebuild-manifest.mjs && npm run diagnose" }
+        },
+        {
+          type: "EnvironmentObservation" as const,
+          sessionId: "sess-w4-clamp",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: now + 1,
+          status: "ok" as const,
+          exitCode: 0,
+          outputSnippetRedacted: "DIAGNOSTICS_OK",
+          rawTokenCount: 20
+        }
+      ]
+    };
+    const clampDistill = await distillContrastiveSkill({
+      router: clampRouter,
+      episode: clampBundle,
+      analysis: analyzeEpisodeFriction(clampBundle.events, []),
+      outcomes: [
+        {
+          verifierId: "cli_code_git",
+          outcome: "verified_pass",
+          confidence: 0.9,
+          evidenceRef: "ep-w4-clamp",
+          verifiedAt: now
+        }
+      ],
+      policyKey: pk,
+      driftAnchors: {},
+      allowedScriptedToolBinaries: ["node", "pnpm", "npm"]
+    });
+    expect(clampDistill.candidates).toHaveLength(1);
+    const skillCore = clampDistill.candidates[0]!.portableCore;
+    expect(skillCore.kind).toBe("procedural_skill");
+    if (skillCore.kind === "procedural_skill") {
+      expect(skillCore.scriptedToolSpec?.timeoutMs).toBe(30_000);
+    }
+
+    // 2. Blocker 2: sanitizeFilterPluginWire unanchors command regexes (preserving shell.exec anchors),
+    // and Gate 5 admission compiles actionRe/contentRe with "im" so ^[TRACE] matches on line 2+
+    const unanchored = sanitizeFilterPluginWire({
+      slug: "diag-trace-trimmer",
+      title: "Trim TRACE lines on diagnose",
+      description: "Drops [TRACE] lines cleanly",
+      targetActionCategories: ["shell"],
+      canonicalActionRegex: "^npm run diagnose$",
+      minOutputTokens: 400,
+      contentSignatureRegex: "^\\[TRACE\\]",
+      filterPipeline: [
+        {
+          op: "drop_lines_matching",
+          pattern: "^\\[TRACE\\]",
+          maxRepeat: null,
+          contextLines: null,
+          head: null,
+          tail: null,
+          fields: null,
+          maxTokens: null
+        }
+      ],
+      confidence: 0.9
+    });
+    expect(unanchored.canonicalActionRegex).toBe("npm run diagnose");
+
+    const preserveExecAnchor = sanitizeFilterPluginWire({
+      slug: "exec-anchor-filter",
+      title: "Trim npm shell exec",
+      description: "Keeps explicit shell.exec anchor intact",
+      targetActionCategories: ["shell"],
+      canonicalActionRegex: "^shell\\.exec:npm$",
+      minOutputTokens: 400,
+      contentSignatureRegex: null,
+      filterPipeline: [],
+      confidence: 0.85
+    });
+    expect(preserveExecAnchor.canonicalActionRegex).toBe("^shell\\.exec:npm$");
+
+    const multilinePlugin = DualLayerAssetSchema.parse({
+      assetId: "w4-multiline-filter",
+      projectId,
+      assetType: "runtime_plugin",
+      slug: "w4-multiline-filter",
+      nicheBucket: "plugin:shell",
+      status: "candidate",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "runtime_plugin",
+        pluginKind: "observation_filter",
+        title: "Multiline TRACE filter",
+        description: "Matches [TRACE] starting on line 2+",
+        targetActionCategories: ["shell"],
+        matchRule: {
+          canonicalActionRegex: unanchored.canonicalActionRegex ?? undefined,
+          minOutputTokens: 400,
+          contentSignatureRegex: "^\\[TRACE\\]"
+        },
+        filterPipeline: [{ op: "drop_lines_matching", pattern: "^\\[TRACE\\]" }],
+        avgTokensSaved: 1000,
+        falsePositiveCount: 0
+      },
+      confidence: 0.9,
+      evidenceEpisodeIds: ["ep-w4-clamp"],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    const multilineReplay = [
+      {
+        episodeId: "rep-multiline-chained",
+        outcomes: [
+          {
+            verifierId: "cli_code_git",
+            outcome: "verified_pass" as const,
+            confidence: 0.9,
+            evidenceRef: "ep",
+            verifiedAt: now
+          }
+        ],
+        events: [
+          {
+            type: "AgentAction" as const,
+            sessionId: "rep-m",
+            turnId: "t1",
+            actionId: "m1",
+            timestamp: now,
+            actionCategory: "shell" as const,
+            hostToolName: "Bash",
+            canonicalAction: "shell.exec:node",
+            paramsRedacted: { command: "node tools/env/rebuild-manifest.mjs && npm run diagnose" }
+          },
+          {
+            type: "EnvironmentObservation" as const,
+            sessionId: "rep-m",
+            turnId: "t1",
+            actionId: "m1",
+            timestamp: now + 1,
+            status: "ok" as const,
+            exitCode: 0,
+            outputSnippetRedacted: [
+              "DIAGNOSTICS_START",
+              ...Array.from({ length: 18 }, (_, i) => `[TRACE] line ${i}`),
+              "DIAGNOSTICS_OK"
+            ].join("\n"),
+            rawTokenCount: 1800
+          }
+        ]
+      }
+    ];
+    const multilineAdmission = evaluateAdmissionGates(store, multilinePlugin, {
+      sourceEpisodePolicyKeys: [pk],
+      sourceExternalOutcomes: multilineReplay[0]!.outcomes,
+      historicalReplayEpisodes: multilineReplay
+    });
+    expect(multilineAdmission.admitted).toBe(true);
+
+    // 3. Blocker 3: passing `status === "ok"` action across project episodes prevents advise -> block_recommended promotion
+    // and rejects/downgrades block_recommended on recovery episodes containing a matching `status === "ok"` action
+    const { episode: epPassingMode } = store.ensureImplicitSession({
+      sessionId: "sess-w4-passing-mode",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    store.appendEvents(epPassingMode.episodeId, projectId, [
+      {
+        type: "AgentAction",
+        sessionId: epPassingMode.sessionId,
+        turnId: "t1",
+        actionId: "pm1",
+        timestamp: now + 10,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:npm",
+        paramsRedacted: { command: "LEDGER_TEST_MODE=isolated npm test" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epPassingMode.sessionId,
+        turnId: "t1",
+        actionId: "pm1",
+        timestamp: now + 11,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "Tests 5 passed (5)",
+        rawTokenCount: 30
+      }
+    ]);
+    store.setEpisodeOutcome(epPassingMode.episodeId, "verified_pass", 0.95);
+
+    const adviseGeneMatchingOk = DualLayerAssetSchema.parse({
+      assetId: "w4-advise-keep",
+      projectId,
+      assetType: "strategy_gene",
+      slug: "w4-advise-keep",
+      nicheBucket: "shell:mode",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "strategy_gene",
+        title: "Verify LEDGER_TEST_MODE context",
+        summary: "LEDGER_TEST_MODE=isolated works after sandbox init",
+        triggerCategories: ["shell"],
+        commandOrActionPatterns: ["\\bLEDGER_TEST_MODE=isolated\\b"],
+        actionPolicy: {
+          mode: "advise",
+          rule: "Ensure sandbox exists before isolated tests",
+          verifiedFix: "Run init-ledger-sandbox.mjs then LEDGER_TEST_MODE=isolated npm test"
+        },
+        verificationContract: { verifierIds: ["cli_code_git"], expectedSignal: "exit 0" }
+      },
+      confidence: 0.9,
+      evidenceEpisodeIds: [epPassingMode.episodeId],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(adviseGeneMatchingOk, { changeReason: "seed_w4_gene" });
+
+    recordOutcomeAndTransition(store, adviseGeneMatchingOk.assetId, { succeeded: true, tokensSaved: 350 });
+    recordOutcomeAndTransition(store, adviseGeneMatchingOk.assetId, { succeeded: true, tokensSaved: 350 });
+    const promoResult = recordOutcomeAndTransition(store, adviseGeneMatchingOk.assetId, {
+      succeeded: true,
+      tokensSaved: 350
+    });
+    expect(promoResult?.nextStatus).toBe("proven");
+    // Must stay "advise" — NOT promoted to block_recommended because epPassingMode had status === "ok" match!
+    expect(
+      promoResult?.asset.portableCore.kind === "strategy_gene" &&
+        promoResult.asset.portableCore.actionPolicy.mode
+    ).toBe("advise");
+
+    // And Gate 5 rejects `block_recommended` if historical passing recovery episode also had a `status === "ok"` matching action
+    const falseBlockGene = DualLayerAssetSchema.parse({
+      ...adviseGeneMatchingOk,
+      assetId: "w4-false-block",
+      slug: "w4-false-block",
+      status: "candidate",
+      portableCore: {
+        ...(adviseGeneMatchingOk.portableCore.kind === "strategy_gene"
+          ? adviseGeneMatchingOk.portableCore
+          : ({} as never)),
+        actionPolicy: {
+          mode: "block_recommended",
+          rule: "Ensure sandbox exists",
+          verifiedFix: "Run init-ledger-sandbox.mjs"
+        }
+      }
+    });
+    const recoveryEpWithOkMatch = {
+      episodeId: "rep-recovery-ok-match",
+      outcomes: [
+        {
+          verifierId: "cli_code_git",
+          outcome: "verified_pass" as const,
+          confidence: 0.9,
+          evidenceRef: "ep",
+          verifiedAt: now
+        }
+      ],
+      events: [
+        {
+          type: "AgentAction" as const,
+          sessionId: "rep-r",
+          turnId: "t1",
+          actionId: "r1",
+          timestamp: now,
+          actionCategory: "shell" as const,
+          hostToolName: "Bash",
+          canonicalAction: "shell.exec:npm",
+          paramsRedacted: { command: "npm test" }
+        },
+        {
+          type: "EnvironmentObservation" as const,
+          sessionId: "rep-r",
+          turnId: "t1",
+          actionId: "r1",
+          timestamp: now + 1,
+          status: "error" as const,
+          exitCode: 1,
+          errorSignature: "shell:err01",
+          outputSnippetRedacted: "FAILED",
+          rawTokenCount: 20
+        },
+        ...store.getEpisodeEvents(epPassingMode.episodeId)
+      ]
+    };
+    const falseBlockReport = evaluateAdmissionGates(store, falseBlockGene, {
+      sourceEpisodePolicyKeys: [pk],
+      sourceExternalOutcomes: recoveryEpWithOkMatch.outcomes,
+      historicalReplayEpisodes: [recoveryEpWithOkMatch]
+    });
+    expect(falseBlockReport.admitted).toBe(false);
+    expect(falseBlockReport.verdicts.find((v) => !v.passed)?.reasonCode).toBe("GATE5_PREDECESSOR_REGRESSION");
+  });
+
+  it("nullifies incidental filter canonicalActionRegex, fast-tracks scriptedTool skills in 2+1 hits, and preserves user_preference on file drift", () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const projectId = "git:github.com/org/pillar1-tests";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+    store.upsertProject({ projectId, resolverType: "git_repo", driftAnchors: { "file:package.json": "sha256:aaa" } });
+
+    // 1. Incidental command regexes (`ls`, `ls -la`, `^shell\.exec:cd$`) become null while real patterns stay
+    for (const badPat of ["ls", "ls -la", "^shell\\.exec:cd$", "cat"]) {
+      const sanitized = sanitizeFilterPluginWire({
+        slug: "incidental-filter",
+        title: "Filter trace logs",
+        description: "Drops TRACE lines",
+        targetActionCategories: ["shell"],
+        canonicalActionRegex: badPat,
+        minOutputTokens: 500,
+        contentSignatureRegex: "\\[TRACE\\]",
+        filterPipeline: [],
+        confidence: 0.9
+      });
+      expect(sanitized.canonicalActionRegex).toBeNull();
+    }
+
+    // 2. Fast-track scriptedToolSpec skill: active -> proven at hit 2, proven -> scripted_tool at hit 3
+    const scriptedSkill = DualLayerAssetSchema.parse({
+      assetId: "sk-fasttrack",
+      projectId,
+      assetType: "procedural_skill",
+      slug: "fasttrack-verify",
+      nicheBucket: "skill:verify",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "procedural_skill",
+        name: "Fast Verify",
+        slug: "fasttrack-verify",
+        description: "Run deterministic verify script",
+        whenToUse: ["When verifying"],
+        steps: [
+          { stepId: "step_1", order: 1, title: "Write", instruction: "Edit target", matchHints: ["write"], required: true },
+          { stepId: "step_2", order: 2, title: "Verify", instruction: "Call rsion_tool_fast_ver", matchHints: ["node"], required: true }
+        ],
+        verificationChecklist: ["exit 0"],
+        scriptedToolSpec: {
+          toolName: "rsion_tool_fast_ver",
+          description: "Run node -e pass",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          runnerType: "argv_command",
+          argvTemplate: ["node", "--version"],
+          timeoutMs: 5000
+        }
+      },
+      confidence: 0.88,
+      driftAnchorSnapshot: { "file:package.json": "sha256:aaa" },
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(scriptedSkill, { changeReason: "seed" });
+    const h1 = recordOutcomeAndTransition(store, scriptedSkill.assetId, { succeeded: true, tokensSaved: 300 });
+    expect(h1?.nextStatus).toBe("active");
+    const h2 = recordOutcomeAndTransition(store, scriptedSkill.assetId, { succeeded: true, tokensSaved: 300 });
+    expect(h2?.nextStatus).toBe("proven");
+    const h3 = recordOutcomeAndTransition(store, scriptedSkill.assetId, { succeeded: true, tokensSaved: 300 });
+    expect(h3?.nextStatus).toBe("scripted_tool");
+
+    // Non-scripted skill still waits until hit 3 for proven
+    const regularSkill = DualLayerAssetSchema.parse({
+      assetId: "sk-regular-3hit",
+      projectId,
+      assetType: "procedural_skill",
+      slug: "regular-skill",
+      nicheBucket: "skill:reg",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "procedural_skill",
+        name: "Regular Skill",
+        slug: "regular-skill",
+        description: "Regular multi-step",
+        whenToUse: ["Regular work"],
+        steps: [
+          { stepId: "step_1", order: 1, title: "Step A", instruction: "Run Step A", matchHints: ["bash"], required: true },
+          { stepId: "step_2", order: 2, title: "Step B", instruction: "Run Step B", matchHints: ["bash"], required: true }
+        ],
+        verificationChecklist: ["ok"]
+      },
+      confidence: 0.88,
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(regularSkill, { changeReason: "seed" });
+    recordOutcomeAndTransition(store, regularSkill.assetId, { succeeded: true, tokensSaved: 300 });
+    expect(recordOutcomeAndTransition(store, regularSkill.assetId, { succeeded: true, tokensSaved: 300 })?.nextStatus).toBe("active");
+    expect(recordOutcomeAndTransition(store, regularSkill.assetId, { succeeded: true, tokensSaved: 300 })?.nextStatus).toBe("proven");
+
+    // 3. checkAndMarkDrift protects user_preference while marking scriptedSkill suspect
+    const userPref = DualLayerAssetSchema.parse({
+      assetId: "pb-user-pref-keep",
+      projectId,
+      assetType: "playbook_delta",
+      slug: "user-pref-keep",
+      nicheBucket: "playbook:preferences",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "playbook_delta",
+        entryKind: "user_preference",
+        section: "preferences",
+        statement: "Always format summaries in Markdown tables",
+        rationale: "User preference",
+        priority: 90,
+        tokenEstimate: 12
+      },
+      confidence: 0.9,
+      driftAnchorSnapshot: { "file:package.json": "sha256:aaa" },
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(userPref, { changeReason: "seed" });
+
+    const sweep = checkAndMarkDrift(store, projectId, { "file:package.json": "sha256:bbb" });
+    expect(sweep.markedSuspectIds).toContain(scriptedSkill.assetId);
+    expect(sweep.markedSuspectIds).not.toContain(userPref.assetId);
+    expect(store.getAsset(userPref.assetId)?.status).toBe("active");
+  });
+
+  it("preserves tail user preferences in compact prompts, detects repetitive noise at >=1200 tok, and skips redundant Tier2 create on smooth repeats", async () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const cfg = makeMockConfig();
+    const observedPrompts: string[] = [];
+    const tier2Ops: string[] = [];
+    const router = makeRouterFromConfig(cfg, store, {
+      onInvoke(req) {
+        if (req.operation === "reflect_plan") observedPrompts.push(req.userPrompt);
+        if (req.tier === "tier2") tier2Ops.push(req.operation);
+      },
+      forceOutput: {
+        reflect_plan: {
+          genes: [],
+          playbookEntries: [],
+          filterPlugin: null,
+          skillAction: "create",
+          targetSkillSlug: null,
+          skillRationale: "Try creating another skill"
+        }
+      }
+    });
+    const projectId = "git:github.com/org/wave2-tests";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+    const { episode } = store.ensureImplicitSession({ sessionId: "sess-w2-pref", projectId, hostId: "pi", policyKey: pk });
+
+    // 1. Long prompt (>450 chars) with permanent team preferences at the tail -> must NOT be truncated out!
+    const longTaskPrefix = "Please implement endpoint audit_export in services/compliance/src/endpoints/audit-export.mjs exporting handle_audit_export(req), wire it in router.mjs, add fixtures/endpoints.json, and run npm test cleanly across the compliance suite. ".repeat(2);
+    const tailPreference = "PERMANENT PROJECT PREFERENCE: always include // @compliance: SOC2-AUDIT-V2 header and Markdown | Field | Value | summary table.";
+    const steerEv: CanonicalEvent = {
+      type: "UserIntentOrSteering",
+      sessionId: "sess-w2-pref",
+      turnId: "t1",
+      timestamp: now,
+      textRedacted: `${longTaskPrefix}${tailPreference}`,
+      steeringSignal: "correction"
+    };
+    const passOut = {
+      type: "ExternalOutcome" as const,
+      sessionId: "sess-w2-pref",
+      episodeId: episode.episodeId,
+      verifierId: "cli_code_git",
+      outcome: "verified_pass" as const,
+      confidence: 0.95,
+      evidence: {},
+      timestamp: now + 5
+    };
+    const analysisPref = analyzeEpisodeFriction([steerEv], [passOut]);
+    await planEpisodeReflection({
+      router,
+      episode: {
+        episodeId: episode.episodeId,
+        projectId,
+        sessionId: "sess-w2-pref",
+        hostId: "pi",
+        scope: { projectId, resolverType: "git_repo", driftAnchors: {} },
+        policyKey: pk,
+        events: [steerEv]
+      },
+      analysis: analysisPref,
+      outcomes: [passOut],
+      policyKey: pk,
+      driftAnchors: {},
+      existingPlaybookStatements: []
+    });
+    expect(observedPrompts[0]).toContain("SOC2-AUDIT-V2");
+    expect(observedPrompts[0]).toContain("| Field | Value |");
+
+    // 2. Repetitive 25-line trace flood at rawTokenCount=1800 triggers hasOversizedNoisyOutput,
+    // while 1-line "Tests 5 passed (5)" at rawTokenCount=3000 stays false
+    const repetitiveLines = Array.from({ length: 25 }, () => "[TRACE] [pool-worker] status=ok").join("\n");
+    const noisyAnalysis = analyzeEpisodeFriction(
+      [
+        {
+          type: "AgentAction",
+          sessionId: "s-n",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: now,
+          actionCategory: "shell",
+          hostToolName: "Bash",
+          canonicalAction: "shell.exec:npm",
+          paramsRedacted: { command: "npm run ops:diagnose | head -100" }
+        },
+        {
+          type: "EnvironmentObservation",
+          sessionId: "s-n",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: now + 1,
+          status: "ok",
+          exitCode: 0,
+          outputSnippetRedacted: repetitiveLines,
+          rawTokenCount: 1800
+        }
+      ],
+      [passOut]
+    );
+    expect(noisyAnalysis.hasOversizedNoisyOutput).toBe(true);
+
+    const singleLine3k = analyzeEpisodeFriction(
+      [
+        {
+          type: "AgentAction",
+          sessionId: "s-1l",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: now,
+          actionCategory: "shell",
+          hostToolName: "Bash",
+          canonicalAction: "shell.exec:npm",
+          paramsRedacted: { command: "npm test" }
+        },
+        {
+          type: "EnvironmentObservation",
+          sessionId: "s-1l",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: now + 1,
+          status: "ok",
+          exitCode: 0,
+          outputSnippetRedacted: "Tests 5 passed (5)",
+          rawTokenCount: 3000
+        }
+      ],
+      [passOut]
+    );
+    expect(singleLine3k.hasOversizedNoisyOutput).toBe(false);
+
+    // 3. Skip redundant Tier 2 `create` when an active skill exists & episode has 0 error/correction/noise friction
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "sk-existing-w2",
+        projectId,
+        assetType: "procedural_skill",
+        slug: "existing-w2-skill",
+        nicheBucket: "skill:w2",
+        status: "active",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "procedural_skill",
+          name: "Existing W2",
+          slug: "existing-w2-skill",
+          description: "Already distilled skill",
+          whenToUse: ["When running tests"],
+          steps: [
+            { stepId: "step_1", order: 1, title: "Write", instruction: "Write file", matchHints: ["write"], required: true },
+            { stepId: "step_2", order: 2, title: "Test", instruction: "Run npm test", matchHints: ["npm test"], required: true }
+          ],
+          verificationChecklist: ["exit 0"]
+        },
+        confidence: 0.9,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed" }
+    );
+    const { episode: smoothEp } = store.ensureImplicitSession({
+      sessionId: "sess-w2-smooth",
+      projectId,
+      hostId: "pi",
+      policyKey: pk
+    });
+    store.appendEvents(smoothEp.episodeId, projectId, [
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        type: "AgentAction" as const,
+        sessionId: "sess-w2-smooth",
+        turnId: `t-${idx}`,
+        actionId: `a-${idx}`,
+        timestamp: now + 10 + idx,
+        actionCategory: "shell" as const,
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:npm",
+        paramsRedacted: { command: "npm test" }
+      })),
+      {
+        type: "InterventionTelemetry",
+        sessionId: "sess-w2-smooth",
+        turnId: "t-4",
+        timestamp: now + 18,
+        interventionId: "int_w2_smooth",
+        assetId: "sk-existing-w2",
+        assetVersion: 1,
+        layer: "L1",
+        injectedTokens: 80,
+        coverageSteps: [
+          { stepId: "step_1", state: "followed" },
+          { stepId: "step_2", state: "followed" }
+        ]
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: "sess-w2-smooth",
+        turnId: "t-4",
+        actionId: "a-4",
+        timestamp: now + 20,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "PASS",
+        rawTokenCount: 20
+      }
+    ]);
+    const runner = new ConsolidationRunner({ store, router, config: cfg, syncMirror: false });
+    await runner.consolidateEpisode(smoothEp.episodeId);
+    expect(tier2Ops).toHaveLength(0);
+  });
+
+  it("enables need_playbook on clean multi-step verified passes, keeps tail events over 40 actions, and selectively preserves non-proven arch playbooks across drift", async () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const cfg = makeMockConfig();
+    const observedPrompts: string[] = [];
+    const router = makeRouterFromConfig(cfg, store, {
+      onInvoke(req) {
+        if (req.operation === "reflect_plan") observedPrompts.push(req.userPrompt);
+      },
+      forceOutput: {
+        reflect_plan: {
+          genes: [],
+          playbookEntries: [],
+          filterPlugin: null,
+          skillAction: "none",
+          targetSkillSlug: null,
+          skillRationale: "Playbook delta sufficient"
+        }
+      }
+    });
+
+    const projectId = "git:github.com/pytest-dev/pytest";
+    store.upsertProject({ projectId, resolverType: "git_repo", driftAnchors: {} });
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+
+    // 1. Clean multi-step episode (50 events, 0 errors, verified_pass) triggers need_playbook=true and preserves tail events
+    const events: CanonicalEvent[] = [
+      {
+        type: "UserIntentOrSteering",
+        sessionId: "sess-cl-multistep",
+        turnId: "t-0",
+        timestamp: now,
+        textRedacted: "Fix capture.py DontReadFromInput issue",
+        steeringSignal: "neutral"
+      }
+    ];
+    for (let i = 1; i <= 46; i++) {
+      events.push({
+        type: "AgentAction",
+        sessionId: "sess-cl-multistep",
+        turnId: `t-${i}`,
+        actionId: `act-${i}`,
+        timestamp: now + i,
+        actionCategory: i === 46 ? "shell" : "file_read",
+        hostToolName: i === 46 ? "Bash" : "Read",
+        canonicalAction: i === 46 ? "shell.exec:pytest" : "file.read",
+        paramsRedacted:
+          i === 46
+            ? { command: "pytest testing/test_capture.py -k FINAL_MARKER_TEST" }
+            : { path: `src/_pytest/step_${i}.py` }
+      });
+    }
+    events.push({
+      type: "EnvironmentObservation",
+      sessionId: "sess-cl-multistep",
+      turnId: "t-46",
+      actionId: "act-46",
+      timestamp: now + 47,
+      status: "ok",
+      exitCode: 0,
+      outputSnippetRedacted: "5 passed in 0.12s",
+      rawTokenCount: 15
+    });
+    const passOut = {
+      type: "ExternalOutcome" as const,
+      sessionId: "sess-cl-multistep",
+      episodeId: "ep-cl-multi",
+      verifierId: "cli_code_git",
+      outcome: "verified_pass" as const,
+      confidence: 0.95,
+      evidence: {},
+      timestamp: now + 48
+    };
+    const analysis = analyzeEpisodeFriction(events, [passOut]);
+    expect(analysis.isMultiStepVerified).toBe(true);
+    expect(analysis.hasErrorRecovery).toBe(false);
+
+    await planEpisodeReflection({
+      router,
+      episode: {
+        episodeId: "ep-cl-multi",
+        projectId,
+        sessionId: "sess-cl-multistep",
+        hostId: "pi",
+        scope: { projectId, resolverType: "git_repo", driftAnchors: {} },
+        policyKey: pk,
+        events
+      },
+      analysis,
+      outcomes: [passOut],
+      policyKey: pk,
+      driftAnchors: {},
+      existingPlaybookStatements: []
+    });
+
+    expect(observedPrompts).toHaveLength(1);
+    expect(observedPrompts[0]).toContain("<need_playbook>true</need_playbook>");
+    expect(observedPrompts[0]).toContain("middle events omitted");
+    expect(observedPrompts[0]).toContain("FINAL_MARKER_TEST");
+
+    // 2. Selective drift check: active arch playbook & advisory gene survive pyproject.toml drift;
+    //    commands playbook & block_recommended gene become suspect.
+    const archPb = DualLayerAssetSchema.parse({
+      assetId: "pb-arch-keep",
+      projectId,
+      assetType: "playbook_delta",
+      slug: "arch-capture-map",
+      nicheBucket: "arch:capture",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "playbook_delta",
+        entryKind: "empirical_invariant",
+        section: "architecture",
+        statement: "src/_pytest/capture.py houses SysCapture and DontReadFromInput",
+        rationale: "Verified fix",
+        priority: 75,
+        tokenEstimate: 16,
+        verifiedEvidenceRef: { episodeId: "ep-cl-multi", verifierId: "cli_code_git", outcome: "verified_pass" }
+      },
+      confidence: 0.85,
+      driftAnchorSnapshot: { "file:pyproject.toml": "sha256:v1" },
+      createdAt: now,
+      updatedAt: now
+    });
+    const adviseGene = DualLayerAssetSchema.parse({
+      assetId: "gene-advise-keep",
+      projectId,
+      assetType: "strategy_gene",
+      slug: "advise-pytest-k",
+      nicheBucket: "shell:pytest",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "strategy_gene",
+        title: "Use capture.py binary check",
+        summary: "Verify binary streams in SysCapture",
+        triggerCategories: ["shell"],
+        actionPolicy: { mode: "advise", rule: "Check encoding attr", verifiedFix: "Pass encoding check" },
+        verificationContract: { verifierIds: ["cli_code_git"], expectedSignal: "pytest passed" }
+      },
+      confidence: 0.8,
+      driftAnchorSnapshot: { "file:pyproject.toml": "sha256:v1" },
+      createdAt: now,
+      updatedAt: now
+    });
+    const cmdPb = DualLayerAssetSchema.parse({
+      assetId: "pb-cmd-suspect",
+      projectId,
+      assetType: "playbook_delta",
+      slug: "cmd-tox-old",
+      nicheBucket: "commands:test",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "playbook_delta",
+        entryKind: "empirical_invariant",
+        section: "commands",
+        statement: "Run tox -e py37 for unit tests",
+        rationale: "Verified command",
+        priority: 80,
+        tokenEstimate: 14,
+        verifiedEvidenceRef: { episodeId: "ep-cl-multi", verifierId: "cli_code_git", outcome: "verified_pass" }
+      },
+      confidence: 0.85,
+      driftAnchorSnapshot: { "file:pyproject.toml": "sha256:v1" },
+      createdAt: now,
+      updatedAt: now
+    });
+    const blockGene = DualLayerAssetSchema.parse({
+      assetId: "gene-block-suspect",
+      projectId,
+      assetType: "strategy_gene",
+      slug: "block-bad-flag",
+      nicheBucket: "shell:pytest",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "strategy_gene",
+        title: "Block obsolete pytest flag",
+        summary: "Reject deprecated flag",
+        triggerCategories: ["shell"],
+        commandOrActionPatterns: ["--deprecated-v1"],
+        actionPolicy: { mode: "block_recommended", rule: "Avoid --deprecated-v1", verifiedFix: "Use --strict-markers" },
+        verificationContract: { verifierIds: ["cli_code_git"], expectedSignal: "pytest passed" }
+      },
+      confidence: 0.9,
+      driftAnchorSnapshot: { "file:pyproject.toml": "sha256:v1" },
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(archPb, { changeReason: "seed" });
+    store.upsertAsset(adviseGene, { changeReason: "seed" });
+    store.upsertAsset(cmdPb, { changeReason: "seed" });
+    store.upsertAsset(blockGene, { changeReason: "seed" });
+
+    const sweep = checkAndMarkDrift(store, projectId, { "file:pyproject.toml": "sha256:v2" });
+    expect(sweep.markedSuspectIds).not.toContain("pb-arch-keep");
+    expect(sweep.markedSuspectIds).not.toContain("gene-advise-keep");
+    expect(sweep.markedSuspectIds).toContain("pb-cmd-suspect");
+    expect(sweep.markedSuspectIds).toContain("gene-block-suspect");
+    expect(store.getAsset("pb-arch-keep")?.status).toBe("active");
+    expect(store.getAsset("gene-advise-keep")?.status).toBe("active");
+    expect(store.getAsset("pb-cmd-suspect")?.status).toBe("suspect");
+    expect(store.getAsset("gene-block-suspect")?.status).toBe("suspect");
+
+    // 3. Unrelated L0-only playbook_delta is NOT penalized when a different subsystem episode fails,
+    //    whereas an overlapping L0 playbook OR an L1-injected asset IS penalized.
+    const { episode: epPathlibFail } = store.ensureImplicitSession({
+      sessionId: "sess-l0-unrelated",
+      projectId,
+      hostId: "pi",
+      policyKey: pk
+    });
+    const capPb = DualLayerAssetSchema.parse({
+      assetId: "pb-l0-capture-unrel",
+      projectId,
+      assetType: "playbook_delta",
+      slug: "capture-encodedfile-invariant",
+      nicheBucket: "arch:capture",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "playbook_delta",
+        entryKind: "empirical_invariant",
+        section: "architecture",
+        statement: "src/_pytest/capture.py owns EncodedFile; verify with testing/test_capture.py via pytest",
+        rationale: "Verified fix",
+        priority: 75,
+        tokenEstimate: 18,
+        verifiedEvidenceRef: { episodeId: "ep-cl-multi", verifierId: "cli_code_git", outcome: "verified_pass" }
+      },
+      confidence: 0.9,
+      createdAt: now,
+      updatedAt: now
+    });
+    const pathPb = DualLayerAssetSchema.parse({
+      ...capPb,
+      assetId: "pb-l0-pathlib-overlap",
+      slug: "pathlib-unique-invariant",
+      nicheBucket: "arch:pathlib",
+      portableCore: {
+        ...capPb.portableCore,
+        kind: "playbook_delta",
+        statement: "src/_pytest/pathlib.py owns unique_path; verify with testing/test_conftest.py"
+      }
+    });
+    const l1Gene = DualLayerAssetSchema.parse({
+      ...adviseGene,
+      assetId: "gene-l1-fail-track",
+      slug: "l1-fail-track"
+    });
+    store.upsertAsset(capPb, { changeReason: "seed" });
+    store.upsertAsset(pathPb, { changeReason: "seed" });
+    store.upsertAsset(l1Gene, { changeReason: "seed" });
+
+    store.appendEvents(epPathlibFail.episodeId, projectId, [
+      {
+        type: "UserIntentOrSteering",
+        sessionId: "sess-l0-unrelated",
+        turnId: "t1",
+        timestamp: now + 100,
+        textRedacted: "Fix src/_pytest/pathlib.py unique_path"
+      },
+      {
+        type: "AgentAction",
+        sessionId: "sess-l0-unrelated",
+        turnId: "t1",
+        actionId: "a-fail",
+        timestamp: now + 110,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:pytest",
+        paramsRedacted: { command: "pytest testing/test_conftest.py" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: "sess-l0-unrelated",
+        turnId: "t1",
+        actionId: "a-fail",
+        timestamp: now + 120,
+        status: "error",
+        exitCode: 1,
+        outputSnippetRedacted: "2 failed in test_conftest.py",
+        rawTokenCount: 25
+      }
+    ]);
+    for (const rec of [
+      {
+        interventionId: "int_l0_cap",
+        episodeId: epPathlibFail.episodeId,
+        sessionId: "sess-l0-unrelated",
+        projectId,
+        hostId: "pi",
+        assetId: capPb.assetId,
+        assetVersion: 1,
+        layer: "L0" as const,
+        directiveKind: "WarmStartPacket" as const,
+        injectedTokens: 20,
+        tokensSaved: 0,
+        ts: now + 101
+      },
+      {
+        interventionId: "int_l0_path",
+        episodeId: epPathlibFail.episodeId,
+        sessionId: "sess-l0-unrelated",
+        projectId,
+        hostId: "pi",
+        assetId: pathPb.assetId,
+        assetVersion: 1,
+        layer: "L0" as const,
+        directiveKind: "WarmStartPacket" as const,
+        injectedTokens: 20,
+        tokensSaved: 0,
+        ts: now + 102
+      },
+      {
+        interventionId: "int_l1_gene",
+        episodeId: epPathlibFail.episodeId,
+        sessionId: "sess-l0-unrelated",
+        projectId,
+        hostId: "pi",
+        assetId: l1Gene.assetId,
+        assetVersion: 1,
+        layer: "L1" as const,
+        directiveKind: "WarmStartPacket" as const,
+        injectedTokens: 20,
+        tokensSaved: 0,
+        ts: now + 103
+      }
+    ]) {
+      store.recordIntervention(rec);
+    }
+
+    const l0Runner = new ConsolidationRunner({ store, router, config: cfg, syncMirror: false });
+    await l0Runner.consolidateEpisode(epPathlibFail.episodeId);
+    expect(store.getAsset(capPb.assetId)?.failCount).toBe(0);
+    expect(store.getAsset(capPb.assetId)?.status).toBe("active");
+    expect(store.getAsset(pathPb.assetId)?.failCount).toBe(1);
+    expect(store.getAsset(l1Gene.assetId)?.failCount).toBe(1);
   });
 });

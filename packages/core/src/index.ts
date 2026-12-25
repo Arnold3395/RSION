@@ -3,4 +3,8 @@ export * from "./steering.js";
 export * from "./observation-filter.js";
 export * from "./knapsack.js";
 export * from "./tool-executor.js";
+export * from "./pipeline/session-resolver.js";
+export * from "./pipeline/context-injector.js";
+export * from "./pipeline/action-interceptor.js";
+export * from "./pipeline/telemetry-recorder.js";
 export * from "./engine.js";
