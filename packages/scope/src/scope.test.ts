@@ -15,6 +15,7 @@ import {
   ensureGitInfoExclude,
   extractIntentClusterTokens,
   hasAnchorDrift,
+  isManifestDriftSensitiveAsset,
   normalizeAnchorKey,
   normalizeGitRemoteUrl,
   normalizePathString,
@@ -757,5 +758,48 @@ describe("@rsion/scope — Drift Anchor Calculator & Comparator", () => {
       "file:package.json",
       "file:tsconfig.json"
     ]);
+  });
+
+  it("classifies only commands playbooks, scripted skills, and blocking genes as manifest-drift sensitive", () => {
+    const provenArch = {
+      status: "proven" as const,
+      portableCore: {
+        kind: "playbook_delta" as const,
+        entryKind: "empirical_invariant" as const,
+        section: "architecture" as const,
+        statement: "src/_pytest/python.py owns package test discovery",
+        rationale: "verified",
+        priority: 80,
+        tokenEstimate: 14,
+        verifiedEvidenceRef: { episodeId: "ep1", verifierId: "cli_code_git" as const, outcome: "verified_pass" as const }
+      }
+    };
+    const provenCmd = {
+      ...provenArch,
+      portableCore: { ...provenArch.portableCore, section: "commands" as const }
+    };
+    const advisoryProvenGene = {
+      status: "proven" as const,
+      portableCore: {
+        kind: "strategy_gene" as const,
+        title: "Advisory gene",
+        preconditions: [],
+        actionPolicy: { mode: "advisory" as const, rule: "prefer module", commandOrActionPatterns: ["pytest"] },
+        effect: "fewer steps"
+      }
+    };
+    const blockingGene = {
+      ...advisoryProvenGene,
+      status: "active" as const,
+      portableCore: {
+        ...advisoryProvenGene.portableCore,
+        actionPolicy: { mode: "block_recommended" as const, rule: "block unsafe", commandOrActionPatterns: ["rm -rf"] }
+      }
+    };
+
+    expect(isManifestDriftSensitiveAsset(provenArch)).toBe(false);
+    expect(isManifestDriftSensitiveAsset(provenCmd)).toBe(true);
+    expect(isManifestDriftSensitiveAsset(advisoryProvenGene)).toBe(false);
+    expect(isManifestDriftSensitiveAsset(blockingGene)).toBe(true);
   });
 });

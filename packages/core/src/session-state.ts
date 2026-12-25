@@ -18,6 +18,7 @@ export interface ActiveSkillCoverageTracker {
     readonly required: boolean;
   }>;
   readonly stepStates: Map<string, "followed" | "skipped" | "failed">;
+  lastSerializedCoverage?: string;
 }
 
 export interface SessionRuntimeState {
@@ -42,6 +43,8 @@ export interface SessionRuntimeState {
   readonly activeSkillTrackers: Map<string, ActiveSkillCoverageTracker>;
   /** Bounded per-session Proxy Decoration Replay LRU (max 512 entries). */
   readonly proxyDecorations: Map<string, string>;
+  /** Count of user intent turns observed in this runtime session (used to disambiguate initial prompts). */
+  intentTurnCount: number;
   lastAccessAt: number;
 }
 

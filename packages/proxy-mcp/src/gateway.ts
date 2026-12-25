@@ -409,6 +409,7 @@ export function createMcpProxyGateway(options: McpGatewayOptions = {}): McpProxy
         const res = await client.getAsset(assetId, {}, Math.max(fastPathTimeoutMs, 2000));
         found = res.asset;
       } else if (slug) {
+        const normalizedSlug = slug.replace(/^rsion-/i, "");
         const res = await client.listAssets(
           {
             ...(session.projectId ? { projectId: session.projectId } : {}),
@@ -419,7 +420,10 @@ export function createMcpProxyGateway(options: McpGatewayOptions = {}): McpProxy
         found = res.assets.find(
           (a) =>
             a.slug === slug ||
-            (a.portableCore.kind === "procedural_skill" && a.portableCore.slug === slug)
+            (normalizedSlug.length > 0 && a.slug === normalizedSlug) ||
+            (a.portableCore.kind === "procedural_skill" &&
+              (a.portableCore.slug === slug ||
+                (normalizedSlug.length > 0 && a.portableCore.slug === normalizedSlug)))
         );
       }
 

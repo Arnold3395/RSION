@@ -28,6 +28,43 @@ import type {
   StructuredInvokeResult
 } from "./types.js";
 
+export function coerceJsonStringifiedContainers(value: unknown): unknown {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed === "null") {
+      return null;
+    }
+    if (
+      (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+      (trimmed.startsWith("{") && trimmed.endsWith("}"))
+    ) {
+      try {
+        const inner: unknown = JSON.parse(trimmed);
+        if (inner !== null && typeof inner === "object") {
+          return coerceJsonStringifiedContainers(inner);
+        }
+      } catch {
+        // Leave malformed JSON-like strings untouched
+      }
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => coerceJsonStringifiedContainers(item));
+  }
+  if (value !== null && typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value)) {
+        out[k] = coerceJsonStringifiedContainers(v);
+      }
+      return out;
+    }
+  }
+  return value;
+}
+
 export class CloudRouter {
   private readonly tier1: CloudTierConfig;
   private readonly tier2: CloudTierConfig;
@@ -135,8 +172,15 @@ export class CloudRouter {
         ? mockSimCost
         : estimateMaxCallCostUsd(tierConfig, estInputTokens);
 
+    const parseWithContainerFallback = (rawData: unknown) => {
+      const direct = req.wireSchema.safeParse(rawData);
+      if (direct.success) return direct;
+      const coerced = req.wireSchema.safeParse(coerceJsonStringifiedContainers(rawData));
+      return coerced.success ? coerced : direct;
+    };
+
     const firstAttempt = await this.executeReservedCall(req, tierConfig, systemPrompt, userPrompt, estCostUsd);
-    const parsed = req.wireSchema.safeParse(firstAttempt.output.rawData);
+    const parsed = parseWithContainerFallback(firstAttempt.output.rawData);
     if (parsed.success) {
       return { data: parsed.data, usage: firstAttempt.usage };
     }
@@ -155,7 +199,7 @@ export class CloudRouter {
       repairUserPrompt,
       estCostUsd
     );
-    const reparsed = req.wireSchema.safeParse(repairAttempt.output.rawData);
+    const reparsed = parseWithContainerFallback(repairAttempt.output.rawData);
     if (reparsed.success) {
       const combinedUsage: CloudUsageRecord = {
         ...repairAttempt.usage,

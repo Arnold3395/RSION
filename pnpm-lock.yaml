@@ -32,6 +32,9 @@ importers:
       '@rsion/daemon':
         specifier: workspace:*
         version: link:packages/daemon
+      '@rsion/eval-ab':
+        specifier: workspace:*
+        version: link:packages/eval-ab
       '@rsion/projector':
         specifier: workspace:*
         version: link:packages/projector
@@ -240,6 +243,36 @@ importers:
       yaml:
         specifier: ^2.9.0
         version: 2.9.1
+      zod:
+        specifier: ^4.0.0
+        version: 4.6.7
+
+  packages/eval-ab:
+    dependencies:
+      '@rsion/adapter-claude':
+        specifier: workspace:*
+        version: link:../adapter-claude
+      '@rsion/adapter-pi':
+        specifier: workspace:*
+        version: link:../adapter-pi
+      '@rsion/daemon':
+        specifier: workspace:*
+        version: link:../daemon
+      '@rsion/scope':
+        specifier: workspace:*
+        version: link:../scope
+      '@rsion/sdk-ts':
+        specifier: workspace:*
+        version: link:../sdk-ts
+      '@rsion/security':
+        specifier: workspace:*
+        version: link:../security
+      '@rsion/storage':
+        specifier: workspace:*
+        version: link:../storage
+      '@rsion/uhal':
+        specifier: workspace:*
+        version: link:../uhal
       zod:
         specifier: ^4.0.0
         version: 4.6.7

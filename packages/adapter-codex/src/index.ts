@@ -30,6 +30,7 @@ export {
   mergeCodexConfigToml,
   resolveCodexDir,
   resolveCodexTransport,
+  resolveEventTimeoutMs,
   uninstallCodexHooks,
   type CodexHookEntry,
   type CodexHookMatcherGroup,

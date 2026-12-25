@@ -407,6 +407,79 @@ describe("@rsion/verifiers — CliCodeGitVerifier", () => {
     expect(r3?.outcome).toBe("reverted");
     expect(r3?.confidence).toBe(0.95);
   });
+
+  it("recognizes sandbox --run-tests and npm run diagnose recovery after early failing npm test", async () => {
+    const verifier = new CliCodeGitVerifier();
+    const res = await verifier.verify(
+      makeEpisode([
+        {
+          type: "AgentAction",
+          sessionId: "sess_1",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: Date.now() - 6000,
+          actionCategory: "shell",
+          hostToolName: "Bash",
+          canonicalAction: "shell.exec:npm",
+          paramsRedacted: { command: "npm test" }
+        },
+        {
+          type: "EnvironmentObservation",
+          sessionId: "sess_1",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: Date.now() - 5000,
+          status: "error",
+          exitCode: 1,
+          outputSnippetRedacted: "1 failed (DIAG_CHECKSUM_MISMATCH)"
+        },
+        {
+          type: "AgentAction",
+          sessionId: "sess_1",
+          turnId: "t2",
+          actionId: "a2",
+          timestamp: Date.now() - 4000,
+          actionCategory: "shell",
+          hostToolName: "Bash",
+          canonicalAction: "shell.exec:node",
+          paramsRedacted: { command: "node tools/env/init-ledger-sandbox.mjs --run-tests" }
+        },
+        {
+          type: "EnvironmentObservation",
+          sessionId: "sess_1",
+          turnId: "t2",
+          actionId: "a2",
+          timestamp: Date.now() - 3000,
+          status: "ok",
+          exitCode: 0,
+          outputSnippetRedacted: "ALL 4 SANDBOX TESTS PASSED"
+        },
+        {
+          type: "AgentAction",
+          sessionId: "sess_1",
+          turnId: "t3",
+          actionId: "a3",
+          timestamp: Date.now() - 2000,
+          actionCategory: "shell",
+          hostToolName: "Bash",
+          canonicalAction: "shell.exec:npm",
+          paramsRedacted: { command: "npm run diagnose" }
+        },
+        {
+          type: "EnvironmentObservation",
+          sessionId: "sess_1",
+          turnId: "t3",
+          actionId: "a3",
+          timestamp: Date.now() - 1000,
+          status: "ok",
+          outputSnippetRedacted: "DIAGNOSTICS_OK REGISTRY_OK"
+        }
+      ]),
+      {}
+    );
+    expect(res).not.toBeNull();
+    expect(res?.outcome).toBe("verified_pass");
+  });
 });
 
 describe("@rsion/verifiers — McpApiSqlVerifier", () => {
@@ -1176,5 +1249,121 @@ describe("@rsion/verifiers — VerifierRegistry Aggregation & Precedence", () =>
       ])
     );
     expect(resResilient.finalOutcome.outcome).toBe("verified_pass");
+  });
+
+  it("allows mid-episode scoped git checkout cleanup before later passing pytest and lets higher-confidence cli_code_git pass supersede earlier http.request fail", async () => {
+    const cliVerifier = new CliCodeGitVerifier();
+    const epCheckoutThenPass = makeEpisode([
+      {
+        type: "AgentAction",
+        sessionId: "sess_clean_co",
+        turnId: "t1",
+        actionId: "w1",
+        timestamp: 1000,
+        actionCategory: "file_write",
+        hostToolName: "Edit",
+        canonicalAction: "file.edit",
+        paramsRedacted: { file_path: "src/_pytest/capture.py" }
+      },
+      {
+        type: "AgentAction",
+        sessionId: "sess_clean_co",
+        turnId: "t2",
+        actionId: "g1",
+        timestamp: 1100,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:git",
+        paramsRedacted: { command: "git checkout -- testing/test_capture.py" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: "sess_clean_co",
+        turnId: "t2",
+        actionId: "g1",
+        timestamp: 1200,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "",
+        rawTokenCount: 1
+      },
+      {
+        type: "AgentAction",
+        sessionId: "sess_clean_co",
+        turnId: "t3",
+        actionId: "p1",
+        timestamp: 1300,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:pytest",
+        paramsRedacted: { command: "pytest testing/test_capture.py" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: "sess_clean_co",
+        turnId: "t3",
+        actionId: "p1",
+        timestamp: 1400,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "77 passed in 1.2s",
+        rawTokenCount: 20
+      }
+    ]);
+    const cleanRes = await cliVerifier.verify(epCheckoutThenPass, {});
+    expect(cleanRes?.outcome).toBe("verified_pass");
+    expect(cleanRes?.confidence).toBe(0.95);
+
+    const reg = createDefaultVerifierRegistry();
+    const httpThenPytestEp = makeEpisode([
+      {
+        type: "AgentAction",
+        sessionId: "sess_http",
+        turnId: "t1",
+        actionId: "h1",
+        timestamp: 1000,
+        actionCategory: "http_api",
+        hostToolName: "Bash",
+        canonicalAction: "http.request",
+        paramsRedacted: { command: "curl https://github.com/pytest-dev/pytest/issues/5840" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: "sess_http",
+        turnId: "t1",
+        actionId: "h1",
+        timestamp: 1100,
+        status: "error",
+        exitCode: 7,
+        outputSnippetRedacted: "Failed to connect",
+        rawTokenCount: 15
+      },
+      {
+        type: "AgentAction",
+        sessionId: "sess_http",
+        turnId: "t2",
+        actionId: "c1",
+        timestamp: 1200,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:pytest",
+        paramsRedacted: { command: "pytest testing/test_conftest.py" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: "sess_http",
+        turnId: "t2",
+        actionId: "c1",
+        timestamp: 1400,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "91 passed in 1.0s",
+        rawTokenCount: 20
+      }
+    ]);
+    const agg = await reg.verifyEpisode(httpThenPytestEp, {});
+    expect(agg.finalOutcome.outcome).toBe("verified_pass");
+    expect(agg.finalOutcome.verifierId).toBe("cli_code_git");
+    expect(agg.finalOutcome.evidence["supersededExploratoryHttpFail"]).toBe(true);
   });
 });

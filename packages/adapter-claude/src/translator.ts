@@ -121,7 +121,12 @@ export async function handleClaudeHookEvent(
   try {
     const sessionId = extractSessionId(payload);
     const cwd = asString(payload["cwd"]).trim() || undefined;
-    const model = asString(payload["model"]).trim() || undefined;
+    const model =
+      asString(payload["model"]).trim() ||
+      asString(payload["model_id"]).trim() ||
+      asString(payload["modelId"]).trim() ||
+      asString(asRecord(payload["session"])["model"]).trim() ||
+      undefined;
     const scopeInput = {
       ...(cwd ? { cwd } : {}),
       ...(model ? { backboneModel: model } : {})
@@ -211,25 +216,39 @@ export async function handleClaudeHookEvent(
       case "PostToolUse": {
         const toolName = asString(payload["tool_name"]).trim() || "unknown";
         const toolInput = redactObject(asRecord(payload["tool_input"]), { workspaceRoot: cwd });
+        const respObj = asRecord(payload["tool_response"]);
+        const rawExit = respObj["exitCode"] ?? respObj["exit_code"] ?? respObj["code"];
+        const exitCode = typeof rawExit === "number" && Number.isFinite(rawExit) ? rawExit : undefined;
+        const respIsError = respObj["is_error"] === true;
+        const status = respIsError || (exitCode !== undefined && exitCode !== 0) ? "error" : "ok";
         const rawResp =
           typeof payload["tool_response"] === "string"
             ? payload["tool_response"]
             : JSON.stringify(payload["tool_response"] ?? "");
         const safeResp = redactText(rawResp, { workspaceRoot: cwd });
 
-        await backend.postAction({
+        const res = await backend.postAction({
           sessionId,
           turnId: generateId("turn"),
           actionId: asString(payload["tool_use_id"]).trim() || generateId("act"),
           actionCategory: classifyToolCategory(toolName),
           hostToolName: toolName,
           params: toolInput,
-          status: "ok",
+          status,
+          ...(exitCode !== undefined ? { exitCode } : {}),
           outputText: safeResp,
           scopeInput,
           hostId: "claude-code"
         });
-        return {};
+        // L3 hooks cannot rewrite tool outputs; return `{}` fast on clean PostToolUse unless a rescue applies
+        if (status === "ok" && !res.rescue) return {};
+        if (!res.rescue) return {};
+        return enforceNoAutoApproval({
+          hookSpecificOutput: {
+            hookEventName: "PostToolUse",
+            additionalContext: formatRescueText(res.rescue)
+          }
+        });
       }
 
       case "PostToolUseFailure": {

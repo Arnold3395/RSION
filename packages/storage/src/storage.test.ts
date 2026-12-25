@@ -16,7 +16,8 @@ import {
   loadRsionConfig,
   openDatabase,
   plainRow,
-  saveRsionConfig
+  saveRsionConfig,
+  tokenizeSearchQuery
 } from "./index.js";
 
 const tempDirs: string[] = [];
@@ -713,5 +714,464 @@ describe("@rsion/storage", () => {
     expect(store.getActiveMetaPolicy("retriever")?.improverGain).toBe(0.12);
 
     store.close();
+  });
+
+  it("supports non-clobbering external outcomes, rsion- slug lookup, skill coverage folding, and non-double-counted stats", () => {
+    const home = makeTempDir();
+    const store = RsionStore.open(path.join(home, "rsion.db"));
+    openClosers.push(() => store.close());
+
+    const projectId = "git:github.com/org/fixes";
+    const policyKey: PolicyKey = {
+      projectId,
+      authContext: "local_dev",
+      sensitivityTier: "internal"
+    };
+    const { episode } = store.ensureImplicitSession({
+      sessionId: "sess-fix-storage",
+      projectId,
+      hostId: "claude-code",
+      policyKey
+    });
+
+    // Fix #1: secondary inconclusive outcome does not clobber verified_pass when updateEpisode=false + setEpisodeOutcome
+    store.recordExternalOutcome(
+      projectId,
+      episode.episodeId,
+      {
+        type: "ExternalOutcome",
+        sessionId: episode.sessionId,
+        episodeId: episode.episodeId,
+        verifierId: "cli_code_git",
+        outcome: "verified_pass",
+        confidence: 0.95,
+        evidence: { exitCode: 0 },
+        timestamp: Date.now()
+      },
+      { updateEpisode: false }
+    );
+    store.recordExternalOutcome(
+      projectId,
+      episode.episodeId,
+      {
+        type: "ExternalOutcome",
+        sessionId: episode.sessionId,
+        episodeId: episode.episodeId,
+        verifierId: "user_steering_rubric",
+        outcome: "inconclusive",
+        confidence: 0.3,
+        evidence: {},
+        timestamp: Date.now()
+      },
+      { updateEpisode: false }
+    );
+    store.setEpisodeOutcome(episode.episodeId, "verified_pass", 0.95);
+    const reloadedEp = store.getEpisode(episode.episodeId)!;
+    expect(reloadedEp.outcomeStatus).toBe("verified_pass");
+    expect(reloadedEp.outcomeConfidence).toBeCloseTo(0.95, 4);
+
+    // Fix #2 & #5: rsion- slug lookup + coverage stats folding
+    const now = Date.now();
+    const skill = DualLayerAssetSchema.parse({
+      assetId: "skill-storage-fix",
+      projectId,
+      assetType: "procedural_skill",
+      slug: "add-handler-test",
+      nicheBucket: "skill:handlers",
+      status: "shadow",
+      version: 1,
+      policyKey,
+      portableCore: {
+        kind: "procedural_skill",
+        name: "Add handler test",
+        slug: "add-handler-test",
+        description: "Add handler and run gated test suite",
+        whenToUse: ["When adding a new handler"],
+        steps: [
+          { stepId: "step_1", order: 1, title: "Inspect", instruction: "Inspect repo layout" },
+          { stepId: "step_2", order: 2, title: "Test", instruction: "Run gated tests" }
+        ],
+        verificationChecklist: ["Exit code 0"],
+        coverageStats: { totalRuns: 0, stepMetrics: {} }
+      },
+      confidence: 0.85,
+      evidenceEpisodeIds: [episode.episodeId],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(skill, { changeReason: "init" });
+    expect(store.getAssetBySlug(projectId, "rsion-add-handler-test", "procedural_skill")?.assetId).toBe(
+      skill.assetId
+    );
+
+    const folded = store.recordSkillCoverageRun(skill.assetId, [
+      { stepId: "step_1", state: "followed" },
+      { stepId: "step_2", state: "followed" }
+    ]);
+    expect(folded?.portableCore.kind).toBe("procedural_skill");
+    if (folded?.portableCore.kind === "procedural_skill") {
+      expect(folded.portableCore.coverageStats.totalRuns).toBe(1);
+      expect(folded.portableCore.coverageStats.stepMetrics["step_1"]).toEqual({
+        followed: 1,
+        skipped: 0,
+        failed: 0
+      });
+    }
+
+    // Fix #4 & #7b: primary intervention update + outcome credit without double-counting getStats().tokensSaved
+    store.updateSessionBackboneModel(episode.sessionId, episode.episodeId, "claude-haiku-5-5");
+    expect(store.getEpisode(episode.episodeId)?.backboneModel).toBe("claude-haiku-5-5");
+
+    store.recordIntervention({
+      interventionId: "int_skill_1",
+      episodeId: episode.episodeId,
+      sessionId: episode.sessionId,
+      projectId,
+      hostId: "claude-code",
+      assetId: skill.assetId,
+      assetVersion: 1,
+      layer: "L1",
+      directiveKind: "SkillDispatch",
+      injectedTokens: 200,
+      tokensSaved: 0,
+      ts: now
+    });
+    store.updateInterventionCoverage("int_skill_1", 1, JSON.stringify([{ stepId: "step_1", state: "followed" }]));
+    store.recordAssetHit(skill.assetId, { succeeded: true, tokensSaved: 1200 });
+    store.creditInterventionOutcome(episode.episodeId, skill.assetId, { tokensSaved: 1200, outcomeDelta: 1 });
+    expect(store.listEpisodeInterventions(episode.episodeId)[0]?.followedRatio).toBe(1);
+    expect(store.getStats({ projectId }).tokensSaved).toBe(1200);
+  });
+
+  it("supports v2 revision-coherence hot-cache auto-rebuild, baselines, negative-transfer metrics, errorCodeIndex, and stopword-aware FTS5 noise filtering", () => {
+    const home = makeTempDir();
+    const dbPath = path.join(home, "v2.db");
+    const workerStore = trackClose(RsionStore.open(dbPath, { role: "worker", rsionHome: home }));
+    const fastStore = trackClose(
+      RsionStore.open(dbPath, { role: "fastpath", rsionHome: home, runMigrations: false })
+    );
+
+    const projectId = "git:github.com/org/v2-contract";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    workerStore.upsertProject({ projectId, resolverType: "git_repo", driftAnchors: {} });
+    expect(workerStore.getProjectRevision(projectId)).toBe(1);
+
+    // Warm fastStore cache at revision 1
+    expect(fastStore.hotCache.getOrBuild(projectId).revision).toBe(1);
+
+    // Worker inserts gene with structured error codes -> bumps revision to 2 automatically
+    const now = Date.now();
+    workerStore.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "gene-code-1",
+        projectId,
+        assetType: "strategy_gene",
+        slug: "diag-checksum-fix",
+        nicheBucket: "shell:diag",
+        status: "active",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "strategy_gene",
+          title: "Fix DIAG_CHECKSUM_MISMATCH during diagnostics rebuild",
+          summary: "When ENV_BOOTSTRAP_REQUIRED or DIAG_CHECKSUM_MISMATCH occurs in ops.json, run rebuild-manifest",
+          triggerCategories: ["shell"],
+          triggerKeywords: ["diagnostics", "rebuild-manifest", "ops.json"],
+          commandOrActionPatterns: [],
+          errorSignatures: ["shell:deadbeef11112222"],
+          actionPolicy: {
+            mode: "advise",
+            rule: "Run rebuild-manifest before ops.json check",
+            verifiedFix: "Execute node scripts/rebuild-manifest.mjs"
+          },
+          verificationContract: { verifierIds: ["cli_code_git"], expectedSignal: "exit 0" }
+        },
+        confidence: 0.9,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_code" }
+    );
+    expect(workerStore.getProjectRevision(projectId)).toBe(2);
+
+    // fastStore was NOT manually invalidated, yet getOrBuild() compares revision and auto-rebuilds!
+    const fastIdx = fastStore.hotCache.getOrBuild(projectId);
+    expect(fastIdx.revision).toBe(2);
+    expect(fastIdx.errorCodeIndex.get("DIAG_CHECKSUM_MISMATCH")?.map((a) => a.assetId)).toEqual([
+      "gene-code-1"
+    ]);
+    expect(fastIdx.errorCodeIndex.get("ENV_BOOTSTRAP_REQUIRED")?.map((a) => a.assetId)).toEqual([
+      "gene-code-1"
+    ]);
+    expect(
+      fastStore.hotCache.lookupByErrorCode(projectId, "ERROR [DIAG_CHECKSUM_MISMATCH]: bad hash", pk).assets.map(
+        (a) => a.assetId
+      )
+    ).toEqual(["gene-code-1"]);
+
+    // Seed unrelated handlers skill + extra docs for realistic IDF noise filtering
+    workerStore.upsertAsset(
+      makeGeneAsset({
+        assetId: "gene-handlers-noise",
+        projectId,
+        slug: "handlers-registry",
+        title: "Register handler in src/handlers",
+        summary: "Add handler module under src/handlers and update registry",
+        policyKey: pk
+      }),
+      { changeReason: "seed_handlers" }
+    );
+    for (let i = 0; i < 6; i++) {
+      workerStore.upsertAsset(
+        makeGeneAsset({
+          assetId: `gene-pad-${i}`,
+          projectId,
+          slug: `pad-asset-${i}`,
+          title: `Unrelated subsystem alpha_${i}`,
+          summary: `Generic subsystem alpha_${i} details`,
+          nicheBucket: `shell:pad_${i}`,
+          policyKey: pk
+        }),
+        { changeReason: "pad" }
+      );
+    }
+
+    // Path/entity extraction matches diag-checksum-fix via ops.json + rebuild-manifest + diagnostics
+    const highSignalHits = fastStore.searchAssets({
+      projectId,
+      policyKey: pk,
+      query: "Please check src/exporters ops.json rebuild-manifest diagnostics"
+    });
+    expect(highSignalHits[0]?.asset.assetId).toBe("gene-code-1");
+    expect(highSignalHits[0]?.matchedTokenRatio).toBeGreaterThan(0.2);
+
+    // Pure stopwords return empty
+    expect(
+      fastStore.searchAssets({
+        projectId,
+        policyKey: pk,
+        query: "please run test and check file src json"
+      })
+    ).toEqual([]);
+
+    // Moving baseline updates
+    const b1 = workerStore.updateProjectBaseline({
+      projectId,
+      nicheBucket: "shell:diag",
+      toolCalls: 4,
+      rawTokens: 1000,
+      failed: false
+    });
+    expect(b1.sampleCount).toBe(1);
+    expect(b1.avgToolCalls).toBe(4);
+    expect(b1.avgRawTokens).toBe(1000);
+    expect(b1.failRate).toBe(0);
+
+    const b2 = workerStore.updateProjectBaseline({
+      projectId,
+      nicheBucket: "shell:diag",
+      toolCalls: 8,
+      rawTokens: 2000,
+      failed: true
+    });
+    expect(b2.sampleCount).toBe(2);
+    expect(b2.avgToolCalls).toBeCloseTo(6, 5);
+    expect(b2.avgRawTokens).toBeCloseTo(1500, 5);
+    expect(b2.failRate).toBeCloseTo(0.5, 5);
+    expect(workerStore.getProjectBaseline(projectId, "shell:diag")?.sampleCount).toBe(2);
+
+    // Negative transfer tracking + intervention metrics
+    const afterNeg = workerStore.recordAssetNegativeTransfer("gene-code-1");
+    expect(afterNeg?.negativeTransferCount).toBe(1);
+    expect(fastStore.getAsset("gene-code-1")?.negativeTransferCount).toBe(1);
+
+    const { episode } = workerStore.ensureImplicitSession({
+      sessionId: "sess-metrics",
+      projectId,
+      hostId: "pi"
+    });
+    workerStore.recordIntervention({
+      interventionId: "int-neg-1",
+      episodeId: episode.episodeId,
+      sessionId: episode.sessionId,
+      projectId,
+      hostId: "pi",
+      assetId: "gene-code-1",
+      assetVersion: 1,
+      layer: "L1",
+      directiveKind: "WarmStartPacket",
+      injectedTokens: 120,
+      tokensSaved: 0,
+      outcomeDelta: -1,
+      ts: now
+    });
+    workerStore.recordIntervention({
+      interventionId: "int-neg-2",
+      episodeId: episode.episodeId,
+      sessionId: episode.sessionId,
+      projectId,
+      hostId: "pi",
+      assetId: "gene-code-1",
+      assetVersion: 1,
+      layer: "L2",
+      directiveKind: "PostFailureRescue",
+      injectedTokens: 80,
+      tokensSaved: 350,
+      outcomeDelta: 1,
+      ts: now + 10
+    });
+    const metrics = workerStore.getAssetInterventionMetrics("gene-code-1");
+    expect(metrics.totalInterventions).toBe(2);
+    expect(metrics.negativeOutcomeCount).toBe(1);
+    expect(metrics.avgOutcomeDelta).toBeCloseTo(0, 5);
+    expect(metrics.totalInjectedTokens).toBe(200);
+    expect(metrics.totalTokensSaved).toBe(350);
+  });
+
+  it("extracts pathEntityTokens and dampens cross-subsystem FTS matches while keeping hostile-punct 1-in-5 recall", () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "fts-subsystem.db"), { role: "worker", rsionHome: home }));
+    const projectId = "git:github.com/org/ledger-svc";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+
+    store.upsertProject({ projectId, resolverType: "git_repo", driftAnchors: {} });
+    const parsed = tokenizeSearchQuery(
+      "Add csv in src/exporters/csv.mjs, update exporter-registry.mjs and reports.json, or run diagnose diagnostics for handlers registry.mjs ops.json"
+    );
+    expect(parsed.pathEntityTokens).toEqual(
+      expect.arrayContaining([
+        "exporters",
+        "csv",
+        "exporter-registry",
+        "reports",
+        "diagnose",
+        "diagnostics",
+        "handlers",
+        "registry",
+        "ops"
+      ])
+    );
+
+    store.upsertAsset(
+      makeGeneAsset({
+        assetId: "skill-handler-wiring",
+        projectId,
+        slug: "ledger-handler-registry-wiring",
+        title: "Ledger handler registry wiring",
+        summary: "Follow existing ledger repository conventions in src/handlers/ and src/registry.mjs",
+        policyKey: pk
+      }),
+      { changeReason: "seed_handler" }
+    );
+
+    store.upsertAsset(
+      makeGeneAsset({
+        assetId: "gene-pnpm-hostile",
+        projectId,
+        slug: "pnpm-eperm-hostile",
+        title: "pnpm EPERM recovery",
+        summary: "Recover pnpm lockfile errors",
+        policyKey: pk
+      }),
+      { changeReason: "seed_pnpm" }
+    );
+
+    // Exporter prompt shares generic words ("ledger", "conventions", "repository") but ZERO pathEntityTokens -> dampened < 0.25!
+    const exporterHits = store.searchAssets({
+      projectId,
+      policyKey: pk,
+      query: "Add a new csv report exporter in src/exporters/ following existing ledger conventions"
+    });
+    expect(exporterHits.map((h) => h.asset.assetId)).not.toContain("skill-handler-wiring");
+
+    // Diagnostics prompt shares generic words ("ledger", "repository") but ZERO pathEntityTokens -> dampened < 0.25!
+    const diagHits = store.searchAssets({
+      projectId,
+      policyKey: pk,
+      query: "Run npm run diagnose to check ledger repository diagnostics"
+    });
+    expect(diagHits.map((h) => h.asset.assetId)).not.toContain("skill-handler-wiring");
+
+    // Handler prompt matches pathEntityTokens ("handlers", "registry") -> recalled cleanly!
+    const handlerHits = store.searchAssets({
+      projectId,
+      policyKey: pk,
+      query: "Add void handler in src/handlers/ and wire src/registry.mjs"
+    });
+    expect(handlerHits.map((h) => h.asset.assetId)).toContain("skill-handler-wiring");
+
+    // Weak 1-in-6 prose overlap without pathEntityTokens stays < 0.25 -> filtered out!
+    const weakHits = store.searchAssets({
+      projectId,
+      policyKey: pk,
+      query: "alpha beta gamma delta epsilon repository"
+    });
+    expect(weakHits).toEqual([]);
+
+    // Hostile 1-in-5 query without pathEntityTokens keeps recall!
+    const hostileHits = store.searchAssets({
+      projectId,
+      policyKey: pk,
+      query: 'hostile:punct (foo)* "bar" pnpm'
+    });
+    expect(hostileHits.map((h) => h.asset.assetId)).toContain("gene-pnpm-hostile");
+
+    // Clean read-only Q&A prompt with 2-letter function words (of/in/do/or) and prose verbs must NOT false-match handler skills!
+    store.upsertAsset(
+      makeGeneAsset({
+        assetId: "skill-in-of-noise",
+        projectId,
+        slug: "ledger-handler-manifest-rebuild",
+        title: "Rebuild ledger manifest in handler registry",
+        summary: "When files in src/handlers are added or modified, do rebuild of manifest",
+        policyKey: pk
+      }),
+      { changeReason: "seed_c10_noise" }
+    );
+    const qaTokens = tokenizeSearchQuery(
+      "Summarize the top-level directory structure of src/ and list the scripts defined in package.json. Do not modify any files or run tests."
+    );
+    for (const stop of ["of", "in", "do", "or", "summarize"]) {
+      expect(qaTokens.latinTokens).not.toContain(stop);
+    }
+    const qaHits = store.searchAssets({
+      projectId,
+      policyKey: pk,
+      query:
+        "Summarize the top-level directory structure of src/ and list the scripts defined in package.json. Do not modify any files or run tests."
+    });
+    expect(qaHits).toEqual([]);
+
+    // ProjectHotIndex observation filter regexes compile with multiline flag ("im") so ^\\[TRACE\\] matches line 2+
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "plugin-trace-multiline",
+        projectId,
+        assetType: "runtime_plugin",
+        slug: "multiline-trace-filter",
+        nicheBucket: "shell:diag_multiline",
+        status: "active",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "runtime_plugin",
+          pluginKind: "observation_filter",
+          title: "Filter multiline [TRACE] output",
+          description: "Matches ^\\[TRACE\\] on line 2+ after header lines",
+          targetActionCategories: ["shell"],
+          matchRule: { contentSignatureRegex: "^\\[TRACE\\]", minOutputTokens: 200 },
+          filterPipeline: [{ op: "drop_lines_matching", pattern: "^\\[TRACE\\]" }]
+        },
+        confidence: 0.9,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      }),
+      { changeReason: "seed_multiline" }
+    );
+    const idx = store.hotCache.getOrBuild(projectId);
+    const traceFilter = idx.observationFilters.find((f) => f.asset.assetId === "plugin-trace-multiline");
+    expect(traceFilter?.contentRegex?.flags).toContain("m");
+    expect(traceFilter?.contentRegex?.test("DIAGNOSTICS_START\n[TRACE] line 2\nERROR")).toBe(true);
   });
 });

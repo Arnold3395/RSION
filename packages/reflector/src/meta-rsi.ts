@@ -78,9 +78,21 @@ function scoreConfigOnHistoricalEpisodes(
   for (const ep of episodes) {
     const events = store.getEpisodeEvents(ep.episodeId);
     const outcomes = store.getExternalOutcomes(ep.episodeId);
+    const interventions = store.listEpisodeInterventions(ep.episodeId);
     const analysis = analyzeEpisodeFriction(events, outcomes);
     const hasPass = outcomes.some((o) => o.outcome === "verified_pass");
     const hasFail = outcomes.some((o) => o.outcome === "verified_fail" || o.outcome === "reverted");
+
+    const totalSaved = interventions.reduce((sum, item) => sum + Math.max(0, item.tokensSaved), 0);
+    const totalInjected = interventions.reduce((sum, item) => sum + Math.max(0, item.injectedTokens), 0);
+    const negCount = interventions.filter((item) => (item.outcomeDelta ?? 0) < 0).length;
+    const posCount = interventions.filter((item) => (item.outcomeDelta ?? 0) > 0).length;
+    const roiBonus =
+      interventions.length > 0
+        ? Math.max(-0.5, Math.min(0.5, (totalSaved - totalInjected) / 2000)) +
+          posCount * 0.1 -
+          negCount * 0.25
+        : 0;
 
     switch (component) {
       case "analyzer": {
@@ -88,9 +100,9 @@ function scoreConfigOnHistoricalEpisodes(
         // Good analyzer triggers reflection on high-friction/recovery episodes and skips trivial 0-friction episodes
         const wouldTrigger = analysis.score >= t1;
         const valuable = analysis.hasErrorRecovery || analysis.hasUserCorrection || analysis.isMultiStepVerified;
-        if (wouldTrigger && valuable) totalScore += 1.0;
-        else if (!wouldTrigger && !valuable) totalScore += 0.8;
-        else if (wouldTrigger && !valuable) totalScore -= 0.5; // wasted cloud spend
+        if (wouldTrigger && valuable) totalScore += 1.0 + Math.max(0, roiBonus);
+        else if (!wouldTrigger && !valuable) totalScore += 0.8 + (negCount > 0 ? 0.2 : 0);
+        else if (wouldTrigger && !valuable) totalScore -= 0.5 + negCount * 0.15; // wasted cloud spend
         else totalScore -= 0.8; // missed valuable learning
         break;
       }
@@ -103,28 +115,39 @@ function scoreConfigOnHistoricalEpisodes(
         // Penalize unnormalized or extreme weights; reward balanced precision favoring proven/verified assets
         const balancePenalty = Math.abs(1 - weightSum) * 2;
         const precisionBonus = bm25W * 0.6 + statusW * 0.9 + confW * 0.8 + recW * 0.5;
-        totalScore += (hasPass ? 1.0 : hasFail ? 0.2 : 0.5) * precisionBonus - balancePenalty;
+        // When interventions experienced negative transfer, prefer higher statusWeight (proven assets) & confidenceWeight
+        const negativeTransferAdjustment =
+          negCount > 0 ? (statusW * 0.6 + confW * 0.3 - bm25W * 0.35) * negCount : 0;
+        totalScore +=
+          (hasPass ? 1.0 : hasFail ? 0.2 : 0.5) * precisionBonus +
+          roiBonus +
+          negativeTransferAdjustment -
+          balancePenalty;
         break;
       }
       case "distiller": {
         const minConf = Number(config["minGeneConfidence"] ?? 0.75);
-        if (hasPass && minConf >= 0.7 && minConf <= 0.92) totalScore += 1.0;
+        const negAdjustment =
+          negCount > 0 ? (minConf >= 0.85 ? 0.35 : minConf < 0.8 ? -0.35 : 0) : 0;
+        if (hasPass && minConf >= 0.7 && minConf <= 0.92) totalScore += 1.0 + roiBonus + negAdjustment;
         else if (minConf < 0.5) totalScore -= 0.6;
-        else totalScore += 0.4;
+        else totalScore += 0.4 + roiBonus + negAdjustment;
         break;
       }
       case "verifier": {
         const minPass = Number(config["minPassConfidence"] ?? 0.6);
-        if (hasPass && minPass >= 0.55 && minPass <= 0.85) totalScore += 1.0;
+        const negAdjustment = negCount > 0 && minPass >= 0.7 ? 0.25 : 0;
+        if (hasPass && minPass >= 0.55 && minPass <= 0.85) totalScore += 1.0 + roiBonus + negAdjustment;
         else if (minPass < 0.4) totalScore -= 1.0; // too permissive -> sycophancy risk
-        else totalScore += 0.5;
+        else totalScore += 0.5 + roiBonus + negAdjustment;
         break;
       }
       case "patcher": {
         const minSkip = Number(config["minSkipRatio"] ?? 0.5);
-        if (analysis.hasSkillCoverageFailure && minSkip <= 0.6) totalScore += 1.0;
-        else if (!analysis.hasSkillCoverageFailure && minSkip >= 0.4) totalScore += 0.7;
-        else totalScore += 0.2;
+        const negAdjustment = negCount > 0 && minSkip <= 0.45 ? 0.25 : 0;
+        if (analysis.hasSkillCoverageFailure && minSkip <= 0.6) totalScore += 1.0 + roiBonus + negAdjustment;
+        else if (!analysis.hasSkillCoverageFailure && minSkip >= 0.4) totalScore += 0.7 + roiBonus + negAdjustment;
+        else totalScore += 0.2 + roiBonus + negAdjustment;
         break;
       }
     }

@@ -316,11 +316,36 @@ describe("@rsion/adapter-pi — L4 Native Substrate Conformance & Lifecycle", ()
     expect(host.registerToolCalls).toBe(initialRegCount);
     expect(host.tools.has("rsion_tool_late_tool")).toBe(false);
 
-    // 7. Execute registered rsion_get_skill & rsion_tool_run_checks tools
+    // 7. Execute registered rsion_get_skill (both bare & rsion-prefixed slugs) & rsion_tool_run_checks tools
     const skillRes = await host.tools
       .get("rsion_get_skill")!
       .execute("c1", { slug: "verify-build" }, undefined, undefined, ctx);
     expect((skillRes.content[0] as { text: string }).text).toContain("Verify Build");
+
+    const prefixedSkillRes = await host.tools
+      .get("rsion_get_skill")!
+      .execute("c1b", { slug: "rsion-verify-build" }, undefined, undefined, ctx);
+    expect((prefixedSkillRes.content[0] as { text: string }).text).toContain("Verify Build");
+
+    // 7b. tool_result propagates non-zero details.exitCode even when isError is false
+    await host.emit(
+      "tool_result",
+      {
+        type: "tool_result",
+        toolCallId: "tc-exit-nonzero",
+        toolName: "bash",
+        input: { command: "npm test" },
+        content: [{ type: "text", text: "Test failed" }],
+        details: { exitCode: 2 },
+        isError: false
+      },
+      ctx
+    );
+    const postedExit = stub.recordedRequests
+      .filter((r) => r.path === "/v1/fastpath/post-action")
+      .at(-1);
+    expect((postedExit?.body as Record<string, unknown>)["status"]).toBe("error");
+    expect((postedExit?.body as Record<string, unknown>)["exitCode"]).toBe(2);
 
     const dynRes = await host.tools
       .get("rsion_tool_run_checks")!

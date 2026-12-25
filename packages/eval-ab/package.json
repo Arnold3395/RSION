@@ -1,0 +1,38 @@
+{
+  "name": "@rsion/eval-ab",
+  "version": "0.1.0",
+  "description": "Production multi-environment A/B experimentation & statistical evaluation framework for RSION",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "rsion-eval-ab": "./dist/cli.js",
+    "rsion-eval-swebench-cl": "./dist/cli-swebench-cl.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run src"
+  },
+  "dependencies": {
+    "@rsion/uhal": "workspace:*",
+    "@rsion/security": "workspace:*",
+    "@rsion/scope": "workspace:*",
+    "@rsion/storage": "workspace:*",
+    "@rsion/sdk-ts": "workspace:*",
+    "@rsion/daemon": "workspace:*",
+    "@rsion/adapter-pi": "workspace:*",
+    "@rsion/adapter-claude": "workspace:*",
+    "zod": "^4.0.0"
+  }
+}

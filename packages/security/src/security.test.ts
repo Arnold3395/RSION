@@ -324,6 +324,35 @@ describe("@rsion/security — Length-Aware Shannon Entropy & Benign False-Positi
       );
     }
   });
+
+  it("preserves tool-call and provider structural IDs without high-entropy collisions while still redacting secrets", () => {
+    const ids = [
+      "toolu_01QQcJPv1vHEiTPm2UFMSW1r",
+      "toolu_01RBxMJvesTsQk9JXf8M6iGM",
+      "call_2f1182dd1d4145ac8ab07312",
+      "fc_9988776655443322aabbccdd",
+      "chatcmpl-9a8b7c6d5e4f3g2h1i0j"
+    ];
+    for (const id of ids) {
+      expect(redactText(id)).toBe(id);
+      expect(detectSecrets(id).hasSecrets).toBe(false);
+    }
+
+    const secret28 = "aB3dE6gH9jK2mN5pQ8rS1tU4vW7x";
+    const redactedObj = redactObject({
+      actionId: ids[0],
+      tool_use_id: ids[1],
+      turnId: "turn_04b5b4b5ec404bc7",
+      episodeId: "Ab3dE6gH9jK2mN5pQ8rS1tU4vW7x",
+      nonIdSecret: "Ab3dE6gH9jK2mN5pQ8rS1tU4vW7x",
+      payload: `TOKEN=${secret28} ref=${ids[2]}`
+    });
+    expect(redactedObj.actionId).toBe(ids[0]);
+    expect(redactedObj.tool_use_id).toBe(ids[1]);
+    expect(redactedObj.episodeId).toBe("Ab3dE6gH9jK2mN5pQ8rS1tU4vW7x");
+    expect(redactedObj.nonIdSecret).toBe("<REDACTED_HIGH_ENTROPY_1>");
+    expect(redactedObj.payload).toBe(`TOKEN=<REDACTED_HIGH_ENTROPY_2> ref=${ids[2]}`);
+  });
 });
 
 describe("@rsion/security — .rsionignore Path & Command Filtering", () => {

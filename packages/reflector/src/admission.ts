@@ -1,6 +1,8 @@
 import {
+  compileSafeRegex,
   detectSecrets,
   evaluateAssetConstitution,
+  safeRegexTest,
   validatePolicyKeyBinding,
   validateRuntimePluginSafety,
   validateSafeRegex,
@@ -9,15 +11,18 @@ import {
 import type { RsionStore } from "@rsion/storage";
 import {
   PRD_ADMISSION_GATES,
+  estimateTokens,
   type AdmissionGateId,
   type AdmissionGateVerdict,
   type AdmissionReport,
+  type AgentActionEvent,
   type AssetStatus,
   type CanonicalEvent,
   type DualLayerAsset,
   type ExternalOutcomeEvent,
   type PolicyKey
 } from "@rsion/uhal";
+import { executeObservationFilterReplay } from "./filter-eval.js";
 
 export interface AdmissionOptions {
   maxProjectMutationsPer24h?: number;
@@ -80,6 +85,164 @@ function collectOverfitCheckStrings(asset: DualLayerAsset): string[] {
   }
 }
 
+const ERROR_SIGNAL_RE = /\b(?:ERROR|FAIL(?:ED|URE)?|Exception)\b/i;
+
+function estimateAssetContentTokens(asset: DualLayerAsset): number {
+  const c = asset.portableCore;
+  switch (c.kind) {
+    case "strategy_gene":
+      return estimateTokens(
+        [
+          c.title,
+          c.summary,
+          c.actionPolicy.rule,
+          c.actionPolicy.verifiedFix,
+          c.actionPolicy.suggestedCommand ?? "",
+          ...c.deadEnds,
+          ...c.commandOrActionPatterns
+        ].join(" ")
+      );
+    case "procedural_skill":
+      return estimateTokens(
+        [
+          c.name,
+          c.description,
+          ...c.whenToUse,
+          ...c.preconditions,
+          ...c.steps.flatMap((s) => [s.title, s.instruction, s.expectedCheck ?? ""]),
+          ...c.antiPatterns,
+          ...c.verificationChecklist
+        ].join(" ")
+      );
+    case "playbook_delta":
+      return estimateTokens(`${c.statement} ${c.rationale}`);
+    case "runtime_plugin":
+      return estimateTokens(
+        [
+          c.title,
+          c.description,
+          c.validatorRule?.message ?? "",
+          c.validatorRule?.suggestedFix ?? ""
+        ].join(" ")
+      );
+  }
+}
+
+export interface PassingOkActionInfo {
+  readonly category: AgentActionEvent["actionCategory"];
+  readonly canonicalAction: string;
+  readonly rawCommandText: string;
+  readonly inspectText: string;
+}
+
+export function collectPassingOkActions(
+  events: readonly CanonicalEvent[]
+): PassingOkActionInfo[] {
+  const okActionIds = new Set<string>();
+  const failedActionIds = new Set<string>();
+  for (const ev of events) {
+    if (ev.type !== "EnvironmentObservation") continue;
+    if (ev.status === "ok" && (ev.exitCode === undefined || ev.exitCode === 0)) {
+      okActionIds.add(ev.actionId);
+    } else {
+      failedActionIds.add(ev.actionId);
+    }
+  }
+  const out: PassingOkActionInfo[] = [];
+  for (const ev of events) {
+    if (ev.type !== "AgentAction") continue;
+    if (!okActionIds.has(ev.actionId) || failedActionIds.has(ev.actionId)) continue;
+    const rawCommandText =
+      typeof ev.paramsRedacted["command"] === "string"
+        ? ev.paramsRedacted["command"]
+        : typeof ev.paramsRedacted["cmd"] === "string"
+          ? ev.paramsRedacted["cmd"]
+          : "";
+    const inspectText = [ev.canonicalAction, rawCommandText, JSON.stringify(ev.paramsRedacted)]
+      .filter(Boolean)
+      .join(" ");
+    out.push({
+      category: ev.actionCategory,
+      canonicalAction: ev.canonicalAction,
+      rawCommandText,
+      inspectText
+    });
+  }
+  return out;
+}
+
+export function doesGenePatternMatchOkActions(
+  patterns: readonly string[],
+  triggerCategories: readonly AgentActionEvent["actionCategory"][],
+  okActions: readonly PassingOkActionInfo[]
+): boolean {
+  if (patterns.length === 0 || okActions.length === 0) return false;
+  const triggerCats = new Set(triggerCategories);
+  const relevant = okActions.filter(
+    (a) => triggerCats.size === 0 || triggerCats.has(a.category)
+  );
+  if (relevant.length === 0) return false;
+  for (const pat of patterns) {
+    if (!pat.trim()) continue;
+    for (const a of relevant) {
+      if (
+        matchesGenePattern(pat, a.canonicalAction) ||
+        (a.rawCommandText.length > 0 && matchesGenePattern(pat, a.rawCommandText)) ||
+        matchesGenePattern(pat, a.inspectText)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function hasGenePatternMatchingOkActionInProject(
+  store: RsionStore,
+  projectId: string,
+  patterns: readonly string[],
+  triggerCategories: readonly AgentActionEvent["actionCategory"][],
+  extraEvents?: readonly CanonicalEvent[],
+  limit = 10
+): boolean {
+  if (patterns.length === 0) return false;
+  if (
+    extraEvents &&
+    extraEvents.length > 0 &&
+    doesGenePatternMatchOkActions(
+      patterns,
+      triggerCategories,
+      collectPassingOkActions(extraEvents)
+    )
+  ) {
+    return true;
+  }
+  const recentEpisodes = store.listProjectEpisodes(projectId, limit);
+  for (const ep of recentEpisodes) {
+    const evs = store.getEpisodeEvents(ep.episodeId);
+    if (
+      doesGenePatternMatchOkActions(
+        patterns,
+        triggerCategories,
+        collectPassingOkActions(evs)
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesGenePattern(pattern: string, inspectText: string): boolean {
+  try {
+    const re = compileSafeRegex(pattern, "i");
+    return safeRegexTest(re, inspectText);
+  } catch {
+    const trimmed = pattern.trim().toLowerCase();
+    return trimmed.length >= 2 && inspectText.toLowerCase().includes(trimmed);
+  }
+}
+
 function scoreAssetOnReplay(
   asset: DualLayerAsset,
   episodes: readonly {
@@ -88,25 +251,76 @@ function scoreAssetOnReplay(
     outcomes: readonly ExternalOutcomeEvent[];
   }[]
 ): { score: number; regressions: number; matchedEpisodes: number } {
+  const estTokens = estimateAssetContentTokens(asset);
+  const bloatThreshold = asset.portableCore.kind === "procedural_skill" ? 450 : 220;
+  const bloatPenalty = 0.0008 * Math.max(0, estTokens - bloatThreshold);
+
   if (episodes.length === 0) {
-    return { score: asset.confidence * 0.5, regressions: 0, matchedEpisodes: 0 };
+    return {
+      score: asset.confidence * 0.5 - bloatPenalty,
+      regressions: 0,
+      matchedEpisodes: 0
+    };
   }
 
   let score = 0;
   let regressions = 0;
+  let overTriggers = 0;
   let matched = 0;
+
+  let noisyPluginEpisodes = 0;
+  let maxFilterTokensSaved = 0;
+  let filterStrippedErrors = false;
 
   for (const ep of episodes) {
     const passed = ep.outcomes.some((o) => o.outcome === "verified_pass" && o.confidence >= 0.6);
     const errSigs = new Set<string>();
-    const actionTexts: string[] = [];
+    let hasAnyObsError = false;
+    const actionTexts: Array<{ category: string; text: string }> = [];
+    const actionsById = new Map<string, AgentActionEvent>();
+    const observations: Array<{
+      action?: AgentActionEvent;
+      canonicalAction: string;
+      category: string;
+      rawTokenCount: number;
+      text: string;
+    }> = [];
 
     for (const ev of ep.events) {
-      if (ev.type === "EnvironmentObservation" && ev.errorSignature) {
-        errSigs.add(ev.errorSignature);
-      }
       if (ev.type === "AgentAction") {
-        actionTexts.push(`${ev.canonicalAction} ${JSON.stringify(ev.paramsRedacted)}`);
+        actionsById.set(ev.actionId, ev);
+        const rawCmd =
+          typeof ev.paramsRedacted["command"] === "string"
+            ? ev.paramsRedacted["command"]
+            : typeof ev.paramsRedacted["cmd"] === "string"
+              ? ev.paramsRedacted["cmd"]
+              : "";
+        actionTexts.push({
+          category: ev.actionCategory,
+          text: [ev.canonicalAction, rawCmd, JSON.stringify(ev.paramsRedacted)]
+            .filter(Boolean)
+            .join(" ")
+        });
+      } else if (ev.type === "EnvironmentObservation") {
+        if (ev.errorSignature) {
+          errSigs.add(ev.errorSignature);
+        }
+        if (
+          ev.status === "error" ||
+          ev.status === "timeout" ||
+          ev.status === "blocked" ||
+          (ev.exitCode !== undefined && ev.exitCode !== 0)
+        ) {
+          hasAnyObsError = true;
+        }
+        const act = actionsById.get(ev.actionId);
+        observations.push({
+          action: act,
+          canonicalAction: act?.canonicalAction ?? "shell.exec",
+          category: act?.actionCategory ?? "shell",
+          rawTokenCount: ev.rawTokenCount,
+          text: ev.outputSnippetRedacted
+        });
       }
     }
 
@@ -117,29 +331,48 @@ function scoreAssetOnReplay(
         matched++;
         score += passed ? 1.0 : 0.4;
       }
-      // Regression check: block_recommended guard must NEVER fire on clean passing episode actions with zero errors
-      if (
-        c.actionPolicy.mode === "block_recommended" &&
-        passed &&
-        errSigs.size === 0 &&
-        c.commandOrActionPatterns.length > 0
-      ) {
-        for (const pat of c.commandOrActionPatterns) {
-          try {
-            const re = new RegExp(pat, "i");
-            if (actionTexts.some((t) => re.test(t))) {
-              regressions++;
-              score -= 2.0;
+
+      // Check ALL commandOrActionPatterns against clean 0-error passing episodes, AND
+      // for `block_recommended`, check ANY `status === "ok"` passing AgentAction in a passing episode
+      const isCleanPassing = passed && errSigs.size === 0 && !hasAnyObsError;
+      if (passed && c.commandOrActionPatterns.length > 0) {
+        const triggeredFalseBlock =
+          c.actionPolicy.mode === "block_recommended" &&
+          doesGenePatternMatchOkActions(
+            c.commandOrActionPatterns,
+            c.triggerCategories,
+            collectPassingOkActions(ep.events)
+          );
+
+        let triggeredOnClean = false;
+        if (isCleanPassing) {
+          const triggerCats = new Set(c.triggerCategories);
+          const relevantTexts = actionTexts
+            .filter((a) => triggerCats.size === 0 || triggerCats.has(a.category as never))
+            .map((a) => a.text);
+
+          for (const pat of c.commandOrActionPatterns) {
+            if (relevantTexts.some((t) => matchesGenePattern(pat, t))) {
+              triggeredOnClean = true;
+              break;
             }
-          } catch {
-            // non-regex literal
+          }
+        }
+        if (triggeredFalseBlock || triggeredOnClean) {
+          overTriggers++;
+          if (c.actionPolicy.mode === "block_recommended") {
+            regressions++;
+            score -= 2.0;
+          } else if (isCleanPassing) {
+            // Penalize noisy `advise` over-triggers on clean passing episodes
+            score -= 0.75;
           }
         }
       }
     } else if (c.kind === "procedural_skill") {
       const allHints = c.steps.flatMap((s) => s.matchHints);
       const hintHits = allHints.filter((h) =>
-        actionTexts.some((t) => t.toLowerCase().includes(h.toLowerCase()))
+        actionTexts.some((t) => t.text.toLowerCase().includes(h.toLowerCase()))
       ).length;
       if (hintHits > 0 && passed) {
         matched++;
@@ -151,22 +384,108 @@ function scoreAssetOnReplay(
         score += 0.8;
       }
     } else if (c.kind === "runtime_plugin") {
-      const hasNoisy = ep.events.some(
-        (ev) => ev.type === "EnvironmentObservation" && ev.rawTokenCount >= 600
-      );
-      if (hasNoisy) {
-        matched++;
-        score += 0.7;
+      if (c.pluginKind === "observation_filter" && c.filterPipeline && c.filterPipeline.length > 0) {
+        const targetCats = new Set(c.targetActionCategories);
+        const minTokens = c.matchRule.minOutputTokens ?? 600;
+        let actionRe: RegExp | undefined;
+        let contentRe: RegExp | undefined;
+        try {
+          if (c.matchRule.canonicalActionRegex) {
+            actionRe = compileSafeRegex(c.matchRule.canonicalActionRegex, "im");
+          }
+          if (c.matchRule.contentSignatureRegex) {
+            contentRe = compileSafeRegex(c.matchRule.contentSignatureRegex, "im");
+          }
+        } catch {
+          actionRe = undefined;
+          contentRe = undefined;
+        }
+
+        for (const obs of observations) {
+          if (obs.rawTokenCount < minTokens && estimateTokens(obs.text) < 150) {
+            continue;
+          }
+          if (targetCats.size > 0 && !targetCats.has(obs.category as never)) {
+            continue;
+          }
+          const rawSnippetTokens = estimateTokens(obs.text);
+
+          const rawCmd =
+            obs.action && typeof obs.action.paramsRedacted["command"] === "string"
+              ? obs.action.paramsRedacted["command"]
+              : "";
+          const actionTarget = rawCmd ? `${obs.canonicalAction} ${rawCmd}` : obs.canonicalAction;
+          const actionMatched =
+            !actionRe ||
+            safeRegexTest(actionRe, actionTarget) ||
+            (rawCmd.length > 0 && safeRegexTest(actionRe, rawCmd)) ||
+            safeRegexTest(actionRe, obs.canonicalAction);
+          if (!actionMatched) {
+            continue;
+          }
+          if (contentRe && !safeRegexTest(contentRe, obs.text)) {
+            continue;
+          }
+
+          if (obs.rawTokenCount >= minTokens || rawSnippetTokens >= 100) {
+            noisyPluginEpisodes++;
+          }
+
+          const res = executeObservationFilterReplay(obs.text, c.filterPipeline, {
+            maxDurationMs: 15
+          });
+          const strippedError =
+            ERROR_SIGNAL_RE.test(obs.text) && !ERROR_SIGNAL_RE.test(res.transformedOutput);
+          if (strippedError) {
+            filterStrippedErrors = true;
+            regressions++;
+            score -= 2.0;
+          }
+          const scaledSaved =
+            obs.rawTokenCount > rawSnippetTokens
+              ? Math.round(res.tokensSaved * (obs.rawTokenCount / Math.max(1, rawSnippetTokens)))
+              : res.tokensSaved;
+          const effectiveSaved = res.tokensSaved >= 30 ? scaledSaved : res.tokensSaved;
+          if (effectiveSaved > maxFilterTokensSaved) {
+            maxFilterTokensSaved = effectiveSaved;
+          }
+          if (!strippedError && res.tokensSaved >= 30 && scaledSaved >= 100) {
+            matched++;
+            score += 0.7;
+          }
+        }
+      } else {
+        const hasNoisy = observations.some((obs) => obs.rawTokenCount >= 600);
+        if (hasNoisy) {
+          matched++;
+          score += 0.7;
+        }
       }
     }
   }
 
-  // If brand new and grounded on source evidence episode, baseline gain is positive
-  if (matched === 0 && asset.externalEvidenceCount > 0) {
+  if (
+    asset.portableCore.kind === "runtime_plugin" &&
+    asset.portableCore.pluginKind === "observation_filter" &&
+    noisyPluginEpisodes > 0 &&
+    (filterStrippedErrors || maxFilterTokensSaved < 100)
+  ) {
+    if (!filterStrippedErrors) {
+      regressions++;
+      score -= 1.0;
+    }
+  }
+
+  // If brand new and grounded on source evidence episode (with zero clean regressions/over-triggers), baseline gain is positive
+  if (matched === 0 && regressions === 0 && overTriggers === 0 && asset.externalEvidenceCount > 0) {
     score = Math.max(score, 0.5 * asset.confidence);
   }
 
-  return { score, regressions, matchedEpisodes: matched };
+  return {
+    score: score - bloatPenalty,
+    regressions,
+    matchedEpisodes: matched
+  };
 }
 
 /**
@@ -425,7 +744,9 @@ export function evaluateAdmissionGates(
   let assignedStatus: AssetStatus;
   if (predecessor) {
     const predEval = scoreAssetOnReplay(predecessor, replayEpisodes);
-    if (candEval.score < predEval.score - 1e-6) {
+    const allowedScoreDrop =
+      opts.isDriftOrPatchRepair && candEval.regressions === 0 ? 0.15 + 1e-6 : 1e-6;
+    if (candEval.score < predEval.score - allowedScoreDrop) {
       return reject(
         PRD_ADMISSION_GATES.ONUS_PREDECESSOR,
         "GATE5_PREDECESSOR_REGRESSION",

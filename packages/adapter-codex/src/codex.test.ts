@@ -17,6 +17,7 @@ import {
   isCodexCurlAvailable,
   parseCodexOtlpLogs,
   parseCodexOtlpTraces,
+  resolveEventTimeoutMs,
   serializeCodexHookOutput,
   uninstallCodexHooks
 } from "./index.js";
@@ -516,5 +517,65 @@ describe("@rsion/adapter-codex — Hook Translator, Windows PS 5.1 Execution, In
     const ctxText = out.hookSpecificOutput?.additionalContext ?? "";
     expect(ctxText.match(/CODEX_UNIQUE_SKILL_BODY/g)).toHaveLength(1);
     expect(ctxText).toContain("CODEX_EXTRA_SKILL");
+  });
+
+  it("applies tiered curl --max-time flags (0.045 PreToolUse, 0.150 SessionStart/Prompt/PreCompact, 0.100 PostToolUse/Stop) and keeps clean PostToolUse lightweight", async () => {
+    expect(resolveEventTimeoutMs("PreToolUse", undefined, {})).toBe(45);
+    expect(resolveEventTimeoutMs("SessionStart", undefined, {})).toBe(150);
+    expect(resolveEventTimeoutMs("UserPromptSubmit", undefined, {})).toBe(150);
+    expect(resolveEventTimeoutMs("PreCompact", undefined, {})).toBe(150);
+    expect(resolveEventTimeoutMs("PostToolUse", undefined, {})).toBe(100);
+    expect(resolveEventTimeoutMs("Stop", undefined, {})).toBe(100);
+    expect(resolveEventTimeoutMs("SessionStart", 45, { RSION_HOOK_TIMEOUT_MS: "300" })).toBe(45);
+    expect(resolveEventTimeoutMs("PreToolUse", undefined, { RSION_HOOK_TIMEOUT_MS: "300" })).toBe(300);
+
+    const home = makeTempDir("codex-tiers");
+    for (const platform of ["win32", "linux"] as const) {
+      expect(
+        buildCodexHookCommand("PreToolUse", { transport: "curl", rsionHome: home, platform })
+      ).toContain("--max-time 0.045");
+      expect(
+        buildCodexHookCommand("SessionStart", { transport: "curl", rsionHome: home, platform })
+      ).toContain("--max-time 0.150");
+      expect(
+        buildCodexHookCommand("UserPromptSubmit", { transport: "curl", rsionHome: home, platform })
+      ).toContain("--max-time 0.150");
+      expect(
+        buildCodexHookCommand("PreCompact", { transport: "curl", rsionHome: home, platform })
+      ).toContain("--max-time 0.150");
+      expect(
+        buildCodexHookCommand("PostToolUse", { transport: "curl", rsionHome: home, platform })
+      ).toContain("--max-time 0.100");
+      expect(
+        buildCodexHookCommand("Stop", { transport: "curl", rsionHome: home, platform })
+      ).toContain("--max-time 0.100");
+    }
+
+    const stub = await createStubDaemonServer();
+    openStubs.push(stub);
+    const client = new RsionClient({
+      baseUrl: stub.url,
+      authToken: stub.authToken,
+      fastPathTimeoutMs: 2000
+    });
+    openClients.push(client);
+
+    const noisyClean = "CODEX_LOG_LINE ".repeat(4500);
+    const cleanRes = await handleCodexHookEvent(
+      "PostToolUse",
+      {
+        session_id: "cx-tier-1",
+        cwd: process.cwd(),
+        tool_name: "powershell",
+        exit_code: 0,
+        output: noisyClean
+      },
+      client
+    );
+    expect(cleanRes).toEqual({});
+    const recorded = stub.recordedRequests.filter((r) => r.path === "/v1/fastpath/post-action").at(-1);
+    expect(((recorded?.body as Record<string, unknown>)["outputText"] as string).length).toBe(
+      noisyClean.length
+    );
   });
 });

@@ -12,7 +12,7 @@ import type { EpisodeBundle, VerifierContext, VerifierPlugin } from "./types.js"
 const execFileAsync = promisify(execFile);
 
 const TEST_BUILD_LINT_CMD_RE =
-  /\b(?:vitest|jest|pytest|py\.test|cargo\s+(?:test|check|build|clippy)|go\s+(?:test|build|vet)|tsc|eslint|ruff|mypy|flake8|biome|pnpm\s+(?:run\s+)?(?:test|build|lint|typecheck|check)|npm\s+(?:run\s+)?(?:test|build|lint|typecheck)|yarn\s+(?:test|build|lint|typecheck)|bun\s+test|make\s+(?:test|build|check)|dotnet\s+(?:test|build)|mvn\s+(?:test|verify|package)|gradle\s+(?:test|check|build))\b/i;
+  /(?:\b(?:vitest|jest|pytest|py\.test|cargo\s+(?:test|check|build|clippy)|go\s+(?:test|build|vet)|tsc|eslint|ruff|mypy|flake8|biome|pnpm\s+(?:run\s+)?(?:test|build|lint|typecheck|check|diagnose|verify)|npm\s+(?:run\s+)?(?:test|build|lint|typecheck|check|diagnose|verify)|yarn\s+(?:run\s+)?(?:test|build|lint|typecheck|check|diagnose|verify)|bun\s+test|make\s+(?:test|build|check)|dotnet\s+(?:test|build)|mvn\s+(?:test|verify|package)|gradle\s+(?:test|check|build))\b|\bnode\s+\S*(?:test|check|diag|verify|sandbox)\S*|(?<![A-Za-z0-9_-])--run-tests(?![A-Za-z0-9_-]))/i;
 
 const TRIVIAL_NOOP_CMD_RE = /^\s*(?:echo|printf|pwd|ls|dir|true|whoami|date|uname)\b/i;
 
@@ -66,8 +66,9 @@ export function parseCliCheckOutput(command: string, output: string, exitCode?: 
   }
 
   // pytest
-  if (lowerCmd.includes("pytest") || /\b={3,}\s*(?:FAILURES|short test summary)\s*={3,}/i.test(output)) {
-    const failed = /\b(\d+)\s+(?:failed|error(?:s)?)\b/i.exec(output);
+  if (lowerCmd.includes("pytest") || /\b={3,}\s*(?:FAILURES|short test summary)\s*={3,}/i.exec(output)) {
+    const failedMatch = /\b(\d+)\s+(?:failed|error(?:s)?)\b/i.exec(output);
+    const failed = failedMatch && Number.parseInt(failedMatch[1]!, 10) > 0 ? failedMatch : null;
     const passed = /\b(\d+)\s+passed\b/i.exec(output);
     if (failed || /={3,}\s*FAILURES\s*={3,}/.test(output)) {
       return { runner: "pytest", failed: true, passed: false, detail: failed?.[0] ?? "pytest failures" };
@@ -130,6 +131,14 @@ export function parseCliCheckOutput(command: string, output: string, exitCode?: 
   }
   if (exitCode !== undefined && exitCode !== 0) {
     return { runner: "cli_check", failed: true, passed: false, detail: `exit code ${exitCode}` };
+  }
+  if (
+    (exitCode === undefined || exitCode === 0) &&
+    (/\bALL\s+\d+\s+[A-Z0-9_\s]*PASSED\b/i.test(output) ||
+      /\bDIAGNOSTICS_OK\b/.test(output) ||
+      /\bREGISTRY_OK\b/.test(output))
+  ) {
+    return { runner: "cli_check", failed: false, passed: true, detail: "passing marker in output" };
   }
   if (exitCode === 0) {
     return { runner: "cli_check", failed: false, passed: true, detail: "exit code 0" };
@@ -213,6 +222,8 @@ export class CliCodeGitVerifier implements VerifierPlugin {
     const modifiedFilesSet = new Set<string>();
     let earliestWriteTs = Number.POSITIVE_INFINITY;
     let sawInEpisodeRevert = false;
+    let lastRevertTs = -1;
+    let lastRevertWasFullReset = false;
 
     const shellEvaluations: Array<{
       command: string;
@@ -249,6 +260,10 @@ export class CliCodeGitVerifier implements VerifierPlugin {
       if (GIT_REVERT_CMD_RE.test(command) && observation.status === "ok" && (observation.exitCode ?? 0) === 0) {
         if (modifiedFilesSet.size > 0 || sawInEpisodeRevert || pairs.length > 1) {
           sawInEpisodeRevert = true;
+          lastRevertTs = observation.timestamp;
+          if (/\bgit\s+(?:reset\s+--hard|revert\b)/i.test(command)) {
+            lastRevertWasFullReset = true;
+          }
         }
       }
 
@@ -292,9 +307,17 @@ export class CliCodeGitVerifier implements VerifierPlugin {
     }
 
     const modifiedFiles = [...modifiedFilesSet];
+    const checkEvals = shellEvaluations.filter((e) => e.isCheckCmd);
 
     // 1. Check Git revert / manual overwrite hook or in-episode git revert.
-    if (sawInEpisodeRevert) {
+    // A file-scoped `git checkout --` / `git restore` followed strictly later by a passing explicit test/build check
+    // is scratch/temp-file cleanup rather than an abandoned episode.
+    const recoveredAfterScopedCheckout =
+      sawInEpisodeRevert &&
+      !lastRevertWasFullReset &&
+      checkEvals.some((e) => e.passed && e.timestamp > lastRevertTs);
+
+    if (sawInEpisodeRevert && !recoveredAfterScopedCheckout) {
       return createOutcomeEvent(
         episode,
         this.id,
@@ -334,7 +357,6 @@ export class CliCodeGitVerifier implements VerifierPlugin {
     );
 
     // 2. Evaluate explicit test/build/lint commands first.
-    const checkEvals = shellEvaluations.filter((e) => e.isCheckCmd);
     if (checkEvals.length > 0) {
       const lastCheck = checkEvals[checkEvals.length - 1]!;
       const hadPriorFailure = seenFailedSignatures.length > 0;

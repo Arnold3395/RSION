@@ -10,13 +10,28 @@ import { fileURLToPath } from "node:url";
  * `node:child_process` ONLY — TECH_SPEC §11.3 & §12).
  *
  * - Always fails open with `{}` and exit code `0` (NEVER exit code 2!).
- * - Hard wall-clock `45ms` deadline.
+ * - Tiered hard wall-clock deadlines (`PreToolUse` 45ms, `Post*`/`Stop`/`SessionEnd` 100ms,
+ *   `SessionStart`/`UserPromptSubmit`/`PreCompact` 150ms), overridable via `timeoutMs` or
+ *   `RSION_HOOK_TIMEOUT_MS`.
  * - Debounced detached `rsiond` auto-spawn guard (`rsiond.spawn.lock`, 5s TTL) on `ECONNREFUSED`.
  */
 
 const DEFAULT_PORT = 19421;
 const DEFAULT_TIMEOUT_MS = 45;
 const SPAWN_LOCK_TTL_MS = 5_000;
+
+const EVENT_TIMEOUT_TIERS_MS: Readonly<Record<string, number>> = {
+  PreToolUse: 45,
+  SessionStart: 150,
+  UserPromptSubmit: 150,
+  PreCompact: 150,
+  PostCompact: 150,
+  PostToolUse: 100,
+  PostToolUseFailure: 100,
+  Stop: 100,
+  SubagentStop: 100,
+  SessionEnd: 100
+};
 
 export interface RunHookFastOptions {
   host: "claude" | "codex";
@@ -87,7 +102,8 @@ function isEnvTruthy(value: string | undefined): boolean {
   return normalized === "1" || normalized === "true" || normalized === "yes";
 }
 
-function resolveTimeoutMs(
+export function resolveEventTimeoutMs(
+  event: string,
   explicitTimeoutMs?: number,
   env: Record<string, string | undefined> = process.env
 ): number {
@@ -99,7 +115,7 @@ function resolveTimeoutMs(
     const n = Number(envTimeout);
     if (n > 0 && n <= 30_000) return n;
   }
-  return DEFAULT_TIMEOUT_MS;
+  return EVENT_TIMEOUT_TIERS_MS[event] ?? DEFAULT_TIMEOUT_MS;
 }
 
 /**
@@ -170,7 +186,7 @@ export function tryDebouncedDaemonSpawn(
 }
 
 /**
- * Streams hook JSON to `http://127.0.0.1:<port>/v1/hooks/<host>/<event>` with hard 45ms fail-open.
+ * Streams hook JSON to `http://127.0.0.1:<port>/v1/hooks/<host>/<event>` with tiered fail-open deadline.
  * Guaranteed to ALWAYS return `exitCode: 0` and valid JSON stdout (`"{}"` on fail-open).
  */
 export function runHookFast(options: RunHookFastOptions): Promise<RunHookFastResult> {
@@ -178,7 +194,7 @@ export function runHookFast(options: RunHookFastOptions): Promise<RunHookFastRes
   const rsionHome = getRsionHome(options.rsionHome, env);
   const port = discoverPort(rsionHome, options.port, env);
   const token = loadToken(rsionHome, options.authToken);
-  const timeoutMs = resolveTimeoutMs(options.timeoutMs, env);
+  const timeoutMs = resolveEventTimeoutMs(options.event, options.timeoutMs, env);
   const bodyBuf = Buffer.from(options.stdinText.trim() ? options.stdinText : "{}", "utf8");
   const reqPath = `/v1/hooks/${encodeURIComponent(options.host)}/${encodeURIComponent(options.event)}`;
 

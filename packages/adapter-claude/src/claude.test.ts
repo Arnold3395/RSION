@@ -15,6 +15,7 @@ import {
   installClaudeHooks,
   isCurlAvailable,
   resolveDefaultClaudeHookFastPath,
+  resolveEventTimeoutMs,
   runHookFast,
   tryDebouncedDaemonSpawn,
   uninstallClaudeHooks
@@ -172,6 +173,29 @@ describe("@rsion/adapter-claude — Hook Translator, hook-fast & Installer", () 
       client
     );
     expect(postOk).toEqual({});
+
+    // 4b. PostToolUse with structured non-zero exitCode & nested session.model propagates status="error" + model
+    await handleClaudeHookEvent(
+      "PostToolUse",
+      {
+        session_id: "c-1",
+        cwd: process.cwd(),
+        session: { model: "claude-haiku-5-5" },
+        tool_name: "Bash",
+        tool_input: { command: "npm test" },
+        tool_response: { stdout: "ERR", exitCode: 1 }
+      },
+      client
+    );
+    const postErrReq = stub.recordedRequests
+      .filter((r) => r.path === "/v1/fastpath/post-action")
+      .at(-1);
+    const postErrBody = postErrReq?.body as Record<string, unknown>;
+    expect(postErrBody["status"]).toBe("error");
+    expect(postErrBody["exitCode"]).toBe(1);
+    expect((postErrBody["scopeInput"] as Record<string, unknown>)?.["backboneModel"]).toBe(
+      "claude-haiku-5-5"
+    );
 
     // 5. PostToolUseFailure -> rescue context
     const postFail = await handleClaudeHookEvent(
@@ -424,5 +448,100 @@ describe("@rsion/adapter-claude — Hook Translator, hook-fast & Installer", () 
     const ctxText = out.hookSpecificOutput?.additionalContext ?? "";
     expect(ctxText.match(/CLAUDE_UNIQUE_SKILL_BODY/g)).toHaveLength(1);
     expect(ctxText).toContain("CLAUDE_EXTRA_SKILL");
+  });
+
+  it("enforces tiered event timeouts (45ms PreToolUse, 150ms SessionStart/Prompt/PreCompact, 100ms Post/Stop) with clean overrides and lightweight clean PostToolUse", async () => {
+    expect(resolveEventTimeoutMs("PreToolUse", undefined, {})).toBe(45);
+    expect(resolveEventTimeoutMs("SessionStart", undefined, {})).toBe(150);
+    expect(resolveEventTimeoutMs("UserPromptSubmit", undefined, {})).toBe(150);
+    expect(resolveEventTimeoutMs("PreCompact", undefined, {})).toBe(150);
+    expect(resolveEventTimeoutMs("PostToolUse", undefined, {})).toBe(100);
+    expect(resolveEventTimeoutMs("PostToolUseFailure", undefined, {})).toBe(100);
+    expect(resolveEventTimeoutMs("Stop", undefined, {})).toBe(100);
+    expect(resolveEventTimeoutMs("SessionEnd", undefined, {})).toBe(100);
+
+    expect(resolveEventTimeoutMs("SessionStart", 45, { RSION_HOOK_TIMEOUT_MS: "250" })).toBe(45);
+    expect(resolveEventTimeoutMs("PreToolUse", undefined, { RSION_HOOK_TIMEOUT_MS: "250" })).toBe(250);
+
+    const home = makeTempDir("claude-tiers");
+    expect(
+      buildClaudeHookCommand("PreToolUse", { transport: "curl", rsionHome: home, platform: "linux" })
+    ).toContain("--max-time 0.045");
+    expect(
+      buildClaudeHookCommand("SessionStart", { transport: "curl", rsionHome: home, platform: "linux" })
+    ).toContain("--max-time 0.150");
+    expect(
+      buildClaudeHookCommand("UserPromptSubmit", { transport: "curl", rsionHome: home, platform: "linux" })
+    ).toContain("--max-time 0.150");
+    expect(
+      buildClaudeHookCommand("PreCompact", { transport: "curl", rsionHome: home, platform: "linux" })
+    ).toContain("--max-time 0.150");
+    expect(
+      buildClaudeHookCommand("PostToolUse", { transport: "curl", rsionHome: home, platform: "linux" })
+    ).toContain("--max-time 0.100");
+    expect(
+      buildClaudeHookCommand("PostToolUseFailure", { transport: "curl", rsionHome: home, platform: "linux" })
+    ).toContain("--max-time 0.100");
+    expect(
+      buildClaudeHookCommand("Stop", { transport: "curl", rsionHome: home, platform: "linux" })
+    ).toContain("--max-time 0.100");
+    expect(
+      buildClaudeHookCommand("SessionEnd", { transport: "curl", rsionHome: home, platform: "linux" })
+    ).toContain("--max-time 0.100");
+
+    // Clean PostToolUse preserves full safeResp for telemetry/noise detection and returns `{}` fast
+    const stub = await createStubDaemonServer();
+    openStubs.push(stub);
+    stub.addFailureRescue((req) =>
+      req.outputText.includes("EPERM_POST_CLAUDE")
+        ? {
+            kind: "PostFailureRescue",
+            interventionId: "int-post-rescue",
+            matchedErrorSignature: req.errorSignature ?? "shell:post",
+            verifiedFix: "Use clean retry",
+            avoidDeadEnds: [],
+            assetId: "g-post",
+            assetVersion: 1
+          }
+        : null
+    );
+    const client = new RsionClient({
+      baseUrl: stub.url,
+      authToken: stub.authToken,
+      fastPathTimeoutMs: 2000
+    });
+    openClients.push(client);
+
+    const noisyClean = "LINE_NOISE ".repeat(5000);
+    const cleanOut = await handleClaudeHookEvent(
+      "PostToolUse",
+      {
+        session_id: "c-tier-1",
+        cwd: process.cwd(),
+        tool_name: "Bash",
+        tool_input: { command: "cat big.log" },
+        tool_response: noisyClean
+      },
+      client
+    );
+    expect(cleanOut).toEqual({});
+    const cleanReq = stub.recordedRequests.filter((r) => r.path === "/v1/fastpath/post-action").at(-1);
+    expect(((cleanReq?.body as Record<string, unknown>)["outputText"] as string).length).toBe(
+      noisyClean.length
+    );
+
+    const errOut = await handleClaudeHookEvent(
+      "PostToolUse",
+      {
+        session_id: "c-tier-1",
+        cwd: process.cwd(),
+        tool_name: "Bash",
+        tool_input: { command: "pnpm test" },
+        tool_response: { stdout: "EPERM_POST_CLAUDE", exitCode: 1 }
+      },
+      client
+    );
+    expect(errOut.hookSpecificOutput?.hookEventName).toBe("PostToolUse");
+    expect(errOut.hookSpecificOutput?.additionalContext).toContain("Use clean retry");
   });
 });

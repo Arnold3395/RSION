@@ -783,4 +783,123 @@ describe("@rsion/daemon (rsiond)", () => {
     const p99 = serverLatenciesMs[p99Idx]!;
     expect(p99).toBeLessThan(50);
   });
+
+  it("supports POST /v1/reflect/prune, periodic worker negative-transfer pruning every 3 jobs, and flush timeoutMs override", async () => {
+    const home = makeTempDir();
+    const daemon = await startRsionDaemon({
+      rsionHome: home,
+      config: makeTestConfig(),
+      port: 0,
+      otlpPort: 0
+    });
+    activeDaemons.push(daemon);
+
+    const tok = daemon.tokens.authToken;
+    const projectId = "custom:prune-test-proj";
+    const now = Date.now();
+    daemon.store.upsertProject({ projectId, resolverType: "explicit_tag", driftAnchors: {} });
+
+    const makeGene = (assetId: string, negativeTransferCount: number) =>
+      DualLayerAssetSchema.parse({
+        assetId,
+        projectId,
+        assetType: "strategy_gene",
+        slug: assetId,
+        nicheBucket: `shell:${assetId}`,
+        status: "active",
+        version: 1,
+        policyKey: { projectId, authContext: "local_dev", sensitivityTier: "internal" },
+        portableCore: {
+          kind: "strategy_gene",
+          title: `Gene ${assetId}`,
+          summary: `Summary for ${assetId}`,
+          triggerCategories: ["shell"],
+          triggerKeywords: ["prune", assetId],
+          errorSignatures: [`shell:${assetId}00000000`],
+          actionPolicy: {
+            mode: "advise",
+            rule: "Avoid failing step rule",
+            verifiedFix: "Run verified fix command"
+          },
+          verificationContract: { verifierIds: ["cli_code_git"], expectedSignal: "exit 0" }
+        },
+        confidence: 0.85,
+        negativeTransferCount,
+        createdAt: now,
+        updatedAt: now
+      });
+
+    daemon.store.upsertAsset(makeGene("neg-manual", 2), { changeReason: "seed_neg_manual" });
+    daemon.store.upsertAsset(makeGene("neg-healthy", 0), { changeReason: "seed_healthy" });
+
+    // Missing projectId returns 400
+    const badPrune = await httpJson({
+      url: `${daemon.baseUrl}/v1/reflect/prune`,
+      token: tok,
+      body: {}
+    });
+    expect(badPrune.status).toBe(400);
+
+    // Explicit POST /v1/reflect/prune demotes active -> suspect and leaves healthy asset active
+    const manualPrune = await httpJson<{
+      projectId: string;
+      demotedIds: string[];
+      archivedIds: string[];
+      evaluatedCount: number;
+    }>({
+      url: `${daemon.baseUrl}/v1/reflect/prune`,
+      token: tok,
+      body: { projectId }
+    });
+    expect(manualPrune.status).toBe(200);
+    expect(manualPrune.data.demotedIds).toEqual(["neg-manual"]);
+    expect(daemon.store.getAsset("neg-manual")?.status).toBe("suspect");
+    expect(daemon.store.getAsset("neg-healthy")?.status).toBe("active");
+
+    // Seed another negative-transfer asset and run 3 consolidation jobs to verify periodic every-3-jobs pruning
+    daemon.store.upsertAsset(makeGene("neg-periodic", 2), { changeReason: "seed_neg_periodic" });
+    for (let i = 0; i < 3; i++) {
+      const sid = `prune-job-sess-${i}`;
+      const { episode } = daemon.store.ensureImplicitSession({
+        sessionId: sid,
+        projectId,
+        hostId: "claude-code"
+      });
+      daemon.store.appendEvents(episode.episodeId, projectId, [
+        {
+          type: "AgentAction",
+          sessionId: sid,
+          turnId: "t-1",
+          actionId: "a-1",
+          timestamp: now + i,
+          actionCategory: "shell",
+          hostToolName: "Bash",
+          canonicalAction: "shell.exec:echo",
+          paramsRedacted: { command: "echo ok" }
+        },
+        {
+          type: "EnvironmentObservation",
+          sessionId: sid,
+          turnId: "t-1",
+          actionId: "a-1",
+          timestamp: now + i + 1,
+          status: "ok",
+          exitCode: 0,
+          outputSnippetRedacted: "ok",
+          rawTokenCount: 5
+        }
+      ]);
+      daemon.store.enqueueReflectionJob({ episodeId: episode.episodeId, projectId });
+    }
+
+    const flushRes = await httpJson<{ processed: number; results: Array<{ prunedAssetIds?: string[] }> }>({
+      url: `${daemon.baseUrl}/v1/reflect/flush`,
+      token: tok,
+      body: { projectId, timeoutMs: 60_000 }
+    });
+    expect(flushRes.status).toBe(200);
+    expect(flushRes.data.processed).toBe(3);
+    expect(daemon.store.getAsset("neg-periodic")?.status).toBe("suspect");
+    expect(daemon.store.getAsset("neg-manual")?.status).toBe("archived");
+  });
 });

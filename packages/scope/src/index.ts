@@ -49,6 +49,7 @@ export {
   collectDriftAnchorsAsync,
   compareDriftAnchors,
   hasAnchorDrift,
+  isManifestDriftSensitiveAsset,
   normalizeAnchorKey,
   type DriftAnchorCategory,
   type DriftAnchorContext,

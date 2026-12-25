@@ -8,6 +8,7 @@ export type CloudOperation =
   | "distill_skill"
   | "curate_playbook"
   | "synthesize_filter"
+  | "reflect_plan"
   | "pin_patch"
   | "rubric_critic"
   | "meta_review";

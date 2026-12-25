@@ -1,5 +1,5 @@
 import type { MockCloudProviderOptions } from "@rsion/cloud-router";
-import type { ConsolidationResult, DriftSweepResult } from "@rsion/reflector";
+import type { ConsolidationResult, DriftSweepResult, PruneResult } from "@rsion/reflector";
 import type { RsionConfig } from "@rsion/uhal";
 
 export interface ConsolidationWorkerData {
@@ -24,6 +24,7 @@ export type MainToWorkerMessage =
       currentAnchors: Record<string, string>;
     }
   | { type: "sync_project"; requestId: string; projectId: string }
+  | { type: "prune_project"; requestId: string; projectId: string }
   | { type: "shutdown"; requestId: string };
 
 export type WorkerToMainMessage =
@@ -33,5 +34,6 @@ export type WorkerToMainMessage =
   | { type: "job_error"; jobId: string; projectId: string; error: string }
   | { type: "flush_done"; requestId: string; processed: number; results: ConsolidationResult[] }
   | { type: "drift_done"; requestId: string; result: DriftSweepResult }
+  | { type: "prune_done"; requestId: string; result: PruneResult }
   | { type: "sync_done"; requestId: string; projectId: string }
   | { type: "shutdown_done"; requestId: string };

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   estimateTokens,
   slugify,
@@ -7,6 +8,7 @@ import {
   type MetaReviewWire,
   type PinPatchWire,
   type PlaybookDeltaWire,
+  type ReflectionPlanWire,
   type RubricCriticWire,
   type SkillWire
 } from "@rsion/uhal";
@@ -53,8 +55,25 @@ function extractCategory(prompt: string): ActionCategory {
   return "shell";
 }
 
+function shortHash(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 8);
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const EPHEMERAL_CMD_RE =
+  /\/tmp\/|\/var\/folders\/|[A-Za-z]:\\Users\\[^\\\s]+\\AppData\\Local\\Temp\\|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/i;
+
+function buildFailingCommandPattern(failedCmd: string | undefined): string[] {
+  if (!failedCmd) return [];
+  const trimmed = failedCmd.trim().slice(0, 80);
+  if (trimmed.length < 3 || EPHEMERAL_CMD_RE.test(trimmed)) return [];
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = `(?:^|")${escaped}`;
+  if (pattern.length > 200) return [];
+  return [pattern];
 }
 
 export class MockCloudProvider {
@@ -74,6 +93,10 @@ export class MockCloudProvider {
 
   getSimulatedCostUsd(): number | undefined {
     return this.options.simulatedCostUsd;
+  }
+
+  hasForcedOutput(operation: CloudOperation): boolean {
+    return Boolean(this.options.forceOutput && operation in this.options.forceOutput);
   }
 
   async invoke(params: {
@@ -122,17 +145,167 @@ export class MockCloudProvider {
     };
   }
 
+  private synthesizeGene(params: {
+    category: ActionCategory;
+    errSig: string;
+    verifiedFix: string;
+    suggestedCmd: string | null;
+    failedCmd: string | undefined;
+    titleCue: string;
+    slugCue: string;
+    nicheTag: string;
+    secretSuffix: string;
+    constitutionViolation: string;
+  }): GeneWire {
+    const commandOrActionPatterns = buildFailingCommandPattern(params.failedCmd);
+    const confidence = 0.88;
+    const actionMode: GeneWire["actionMode"] =
+      commandOrActionPatterns.length > 0 && confidence >= 0.85 ? "block_recommended" : "advise";
+    return {
+      slug: params.slugCue,
+      nicheDomainTag: params.nicheTag,
+      title: `${params.titleCue}${params.secretSuffix}`.slice(0, 120),
+      summary: `Verified strategy gene preventing ${params.errSig}.${params.constitutionViolation}`.slice(
+        0,
+        500
+      ),
+      triggerCategories: [params.category],
+      triggerKeywords: [params.slugCue, params.category, "error", "build"],
+      commandOrActionPatterns,
+      errorSignatures: [params.errSig],
+      symptom: `Observed recurring failure matching ${params.errSig}`,
+      rootCause: "Missing prerequisite build or environment step before verification",
+      deadEnds: ["Retrying the identical failing command without applying the verified fix"],
+      actionMode,
+      rule: `Apply verified resolution before retrying.${params.constitutionViolation}`,
+      verifiedFix: `${params.verifiedFix}${params.secretSuffix}${params.constitutionViolation}`,
+      suggestedCommand: params.suggestedCmd,
+      expectedSignal: "External verifier reports verified_pass",
+      scopePathPatterns: [],
+      isHostOverlayOnly: false,
+      hostOverlayGuardrails: [],
+      confidence
+    };
+  }
+
+  private synthesizePlaybookEntries(params: {
+    slugCue: string;
+    verifiedFix: string;
+    userCorrection: string | undefined;
+    secretSuffix: string;
+    constitutionViolation: string;
+  }): PlaybookDeltaWire["entries"] {
+    const isPref = Boolean(params.userCorrection);
+    return [
+      {
+        slug: slugify(isPref ? `pref-${params.slugCue}` : `inv-${params.slugCue}`, 64),
+        entryKind: isPref ? "user_preference" : "empirical_invariant",
+        section: isPref ? "preferences" : "commands",
+        statement: (
+          params.userCorrection ??
+          `${params.verifiedFix}${params.secretSuffix}${params.constitutionViolation}`
+        ).slice(0, 180),
+        rationale: isPref
+          ? "Explicit user steering preference captured from session"
+          : "Empirically verified project invariant",
+        priority: isPref ? 85 : 75,
+        supersedesAssetId: null,
+        confidence: 0.88
+      }
+    ];
+  }
+
+  private synthesizeFilter(params: {
+    category: ActionCategory;
+    slugCue: string;
+    secretSuffix: string;
+    noisyPrefixPattern?: string;
+  }): FilterPluginWire {
+    const makeOp = (
+      op: FilterPluginWire["filterPipeline"][number]["op"],
+      overrides: Partial<FilterPluginWire["filterPipeline"][number]> = {}
+    ): FilterPluginWire["filterPipeline"][number] => ({
+      op,
+      pattern: null,
+      maxRepeat: null,
+      contextLines: null,
+      head: null,
+      tail: null,
+      fields: null,
+      maxTokens: null,
+      ...overrides
+    });
+
+    const middleOp = params.noisyPrefixPattern
+      ? makeOp("drop_lines_matching", { pattern: params.noisyPrefixPattern })
+      : makeOp("keep_lines_matching", {
+          pattern: "\\b(?:ERROR|FAIL|Exception)\\b",
+          contextLines: 2
+        });
+
+    return {
+      slug: slugify(`filter-${params.category}-${params.slugCue}`, 64),
+      title: `Compact noisy ${params.category} output`,
+      description: `Declarative ObservationFilter trimming verbose ${params.category} logs while keeping errors.${params.secretSuffix}`,
+      targetActionCategories: [params.category],
+      canonicalActionRegex: null,
+      minOutputTokens: 600,
+      contentSignatureRegex: null,
+      filterPipeline: [
+        makeOp("strip_ansi"),
+        middleOp,
+        makeOp("dedupe_consecutive_lines", { maxRepeat: 2 }),
+        makeOp("keep_head_tail_lines", { head: 20, tail: 30 })
+      ],
+      confidence: 0.86
+    };
+  }
+
   private synthesizeDeterministicOutput(operation: CloudOperation, userPrompt: string): unknown {
     const category = extractCategory(userPrompt);
-    const errSig = extractTag(userPrompt, "error_signature") ?? `${category}:mock000000000001`;
+    const explicitErrSig = extractTag(userPrompt, "error_signature");
+    const errSig = explicitErrSig ?? `${category}:mock000000000001`;
     const verifiedFix =
       extractTag(userPrompt, "verified_fix") ??
       "Run the verified recovery command and re-run the project test suite";
     const suggestedCmd = extractTag(userPrompt, "suggested_command") ?? null;
-    const titleCue = extractTag(userPrompt, "title") ?? "Avoid repeated failure pattern";
-    const slugCue = slugify(extractTag(userPrompt, "slug") ?? titleCue, 48);
+    const failedCmd = extractTag(userPrompt, "failed_command");
+    const explicitTitle = extractTag(userPrompt, "title");
+    const explicitSlug = extractTag(userPrompt, "slug");
     const nicheTag = extractTag(userPrompt, "niche_domain") ?? "build_test";
     const userCorrection = extractTag(userPrompt, "user_correction");
+    const noisyCmd = extractTag(userPrompt, "noisy_command");
+    const noisyPrefix = extractTag(userPrompt, "noisy_prefix");
+
+    const titleCue =
+      explicitTitle ??
+      (explicitErrSig
+        ? `Avoid ${category} failure (${explicitErrSig.slice(-8)})`
+        : userCorrection
+          ? userCorrection.slice(0, 60)
+          : "Avoid repeated failure pattern");
+    const slugCue = explicitSlug
+      ? slugify(explicitSlug, 48)
+      : explicitTitle
+        ? slugify(explicitTitle, 48)
+        : explicitErrSig
+          ? slugify(
+              `${category}-${explicitErrSig.replace(/[^a-z0-9]+/gi, "-").slice(-16)}-${shortHash(explicitErrSig)}`,
+              48
+            )
+          : userCorrection
+            ? slugify(`${userCorrection.slice(0, 24)}-${shortHash(userCorrection)}`, 48)
+            : noisyCmd
+              ? slugify(`${noisyCmd.slice(0, 24)}-${shortHash(noisyCmd)}`, 48)
+              : suggestedCmd
+                ? slugify(`${suggestedCmd.slice(0, 24)}-${shortHash(suggestedCmd)}`, 48)
+                : "avoid-repeated-failure-pattern";
+    const prefSlugCue = userCorrection
+      ? slugify(`${userCorrection.slice(0, 24)}-${shortHash(userCorrection)}`, 48)
+      : slugCue;
+    const filterSlugCue = noisyCmd
+      ? slugify(`${noisyCmd.slice(0, 24)}-${shortHash(noisyCmd)}`, 48)
+      : slugCue;
 
     const secretSuffix = this.options.forceSecretLeak
       ? " sk-ant-api03-FAKELEAKTESTKEY1234567890ABCDEFGH"
@@ -143,32 +316,18 @@ export class MockCloudProvider {
 
     switch (operation) {
       case "distill_gene": {
-        const gene: GeneWire = {
-          slug: slugCue,
-          nicheDomainTag: nicheTag,
-          title: `${titleCue}${secretSuffix}`.slice(0, 120),
-          summary: `Verified strategy gene preventing ${errSig}.${constitutionViolation}`.slice(
-            0,
-            500
-          ),
-          triggerCategories: [category],
-          triggerKeywords: [slugCue, category, "error", "build"],
-          commandOrActionPatterns: suggestedCmd ? [suggestedCmd.split(" ")[0] ?? "pnpm"] : [],
-          errorSignatures: [errSig],
-          symptom: `Observed recurring failure matching ${errSig}`,
-          rootCause: "Missing prerequisite build or environment step before verification",
-          deadEnds: ["Retrying the identical failing command without applying the verified fix"],
-          actionMode: "advise",
-          rule: `Apply verified resolution before retrying.${constitutionViolation}`,
-          verifiedFix: `${verifiedFix}${secretSuffix}${constitutionViolation}`,
-          suggestedCommand: suggestedCmd,
-          expectedSignal: "External verifier reports verified_pass",
-          scopePathPatterns: [],
-          isHostOverlayOnly: false,
-          hostOverlayGuardrails: [],
-          confidence: 0.88
-        };
-        return gene;
+        return this.synthesizeGene({
+          category,
+          errSig,
+          verifiedFix,
+          suggestedCmd,
+          failedCmd,
+          titleCue,
+          slugCue,
+          nicheTag,
+          secretSuffix,
+          constitutionViolation
+        });
       }
       case "distill_skill": {
         const skillSlug = slugify(extractTag(userPrompt, "skill_slug") ?? `${slugCue}-workflow`, 48);
@@ -213,77 +372,121 @@ export class MockCloudProvider {
           ],
           antiPatterns: ["Skipping prerequisite compilation or ignoring error output"],
           verificationChecklist: ["External verifier confirms verified_pass"],
+          scriptedTool: null,
           confidence: 0.9
         };
         return skill;
       }
       case "curate_playbook": {
-        const isPref = Boolean(userCorrection);
         const delta: PlaybookDeltaWire = {
-          entries: [
-            {
-              slug: slugify(isPref ? `pref-${slugCue}` : `inv-${slugCue}`, 64),
-              entryKind: isPref ? "user_preference" : "empirical_invariant",
-              section: isPref ? "preferences" : "commands",
-              statement: (
-                userCorrection ??
-                `${verifiedFix}${secretSuffix}${constitutionViolation}`
-              ).slice(0, 400),
-              rationale: isPref
-                ? "Explicit user steering preference captured from session"
-                : "Empirically verified project invariant",
-              priority: isPref ? 85 : 75,
-              supersedesAssetId: null,
-              confidence: 0.88
-            }
-          ]
+          entries: this.synthesizePlaybookEntries({
+            slugCue: prefSlugCue,
+            verifiedFix,
+            userCorrection,
+            secretSuffix,
+            constitutionViolation
+          })
         };
         return delta;
       }
       case "synthesize_filter": {
-        const filter: FilterPluginWire = {
-          slug: slugify(`filter-${category}-${slugCue}`, 64),
-          title: `Compact noisy ${category} output`,
-          description: `Declarative ObservationFilter trimming verbose ${category} logs while keeping errors.${secretSuffix}`,
-          targetActionCategories: [category],
-          canonicalActionRegex: null,
-          minOutputTokens: 600,
-          contentSignatureRegex: null,
-          filterPipeline: [
-            {
-              op: "strip_ansi",
-              pattern: null,
-              maxRepeat: null,
-              contextLines: null,
-              head: null,
-              tail: null,
-              fields: null,
-              maxTokens: null
-            },
-            {
-              op: "dedupe_consecutive_lines",
-              pattern: null,
-              maxRepeat: 2,
-              contextLines: null,
-              head: null,
-              tail: null,
-              fields: null,
-              maxTokens: null
-            },
-            {
-              op: "keep_head_tail_lines",
-              pattern: null,
-              maxRepeat: null,
-              contextLines: null,
-              head: 20,
-              tail: 30,
-              fields: null,
-              maxTokens: null
-            }
-          ],
-          confidence: 0.86
+        return this.synthesizeFilter({
+          category,
+          slugCue: filterSlugCue,
+          secretSuffix,
+          noisyPrefixPattern: noisyPrefix
+        });
+      }
+      case "reflect_plan": {
+        const needGeneTag = extractTag(userPrompt, "need_gene");
+        const needPlaybookTag = extractTag(userPrompt, "need_playbook");
+        const needFilterTag = extractTag(userPrompt, "need_filter");
+        const needSkillTag = extractTag(userPrompt, "need_skill");
+        const hasCovFail = extractTag(userPrompt, "has_coverage_failure") === "true";
+        const failingSkillSlug = extractTag(userPrompt, "failing_skill_slug") ?? null;
+
+        const needGene =
+          needGeneTag === "true" ||
+          (needGeneTag === undefined && Boolean(extractTag(userPrompt, "error_signature")));
+        const needPlaybook =
+          needPlaybookTag === "true" ||
+          (needPlaybookTag === undefined &&
+            (Boolean(userCorrection) || Boolean(extractTag(userPrompt, "error_signature"))));
+        const needFilter =
+          needFilterTag === "true" ||
+          (needFilterTag === undefined &&
+            Boolean(extractTag(userPrompt, "noisy_command") || extractTag(userPrompt, "noisy_sample")));
+        const needSkill =
+          needSkillTag === "true" ||
+          (needSkillTag === undefined && Boolean(suggestedCmd));
+
+        const genes = needGene
+          ? [
+              this.synthesizeGene({
+                category,
+                errSig,
+                verifiedFix,
+                suggestedCmd,
+                failedCmd,
+                titleCue,
+                slugCue,
+                nicheTag,
+                secretSuffix,
+                constitutionViolation
+              })
+            ]
+          : [];
+
+        const playbookEntries = needPlaybook
+          ? this.synthesizePlaybookEntries({
+              slugCue: prefSlugCue,
+              verifiedFix,
+              userCorrection,
+              secretSuffix,
+              constitutionViolation
+            })
+          : [];
+
+        const noisyCatTag = extractTag(userPrompt, "noisy_action_category");
+        const filterCategory: ActionCategory =
+          noisyCatTag &&
+          ["shell", "file_read", "file_write", "mcp_tool", "http_api", "sql", "browser_gui", "subagent", "other"].includes(
+            noisyCatTag
+          )
+            ? (noisyCatTag as ActionCategory)
+            : category;
+
+        const filterPlugin = needFilter
+          ? this.synthesizeFilter({
+              category: filterCategory,
+              slugCue: filterSlugCue,
+              secretSuffix,
+              noisyPrefixPattern: noisyPrefix
+            })
+          : null;
+
+        let skillAction: ReflectionPlanWire["skillAction"] = "none";
+        let targetSkillSlug: string | null = null;
+        let skillRationale = "No procedural skill creation or repair needed.";
+
+        if (hasCovFail) {
+          skillAction = "pin_patch";
+          targetSkillSlug = failingSkillSlug;
+          skillRationale = "Active skill experienced step failure or low follow ratio.";
+        } else if (needSkill) {
+          skillAction = "create";
+          skillRationale = "Multi-step verified workflow qualifies for contrastive skill distillation.";
+        }
+
+        const plan: ReflectionPlanWire = {
+          genes,
+          playbookEntries,
+          filterPlugin,
+          skillAction,
+          targetSkillSlug,
+          skillRationale
         };
-        return filter;
+        return plan;
       }
       case "pin_patch": {
         const failingStepId = extractTag(userPrompt, "failing_step") ?? "step_execute";

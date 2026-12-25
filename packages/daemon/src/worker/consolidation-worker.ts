@@ -4,6 +4,7 @@ import { WorkspaceProjector } from "@rsion/projector";
 import {
   ConsolidationRunner,
   checkAndMarkDrift,
+  pruneNegativeTransferAssets,
   type ConsolidationResult
 } from "@rsion/reflector";
 import { detectSecrets, redactText } from "@rsion/security";
@@ -58,6 +59,7 @@ export function startConsolidationWorkerLoop(data: ConsolidationWorkerData): voi
   const maxConcurrency = Math.max(1, Math.min(2, data.maxConcurrency ?? 2));
   const pollIntervalMs = data.pollIntervalMs ?? 2000;
   const busyProjects = new Set<string>();
+  const completedJobsByProject = new Map<string, number>();
   const inFlight = new Set<{
     projectId: string;
     episodeId: string;
@@ -73,8 +75,30 @@ export function startConsolidationWorkerLoop(data: ConsolidationWorkerData): voi
       const result = await runner.consolidateEpisode(job.episodeId);
       store.completeReflectionJob(job.jobId);
 
+      const completedCount = (completedJobsByProject.get(job.projectId) ?? 0) + 1;
+      completedJobsByProject.set(job.projectId, completedCount);
+
+      let shouldInvalidate = result.needsProjectInvalidation;
+      let prunedIds: string[] | undefined;
+      if (completedCount % 3 === 0) {
+        try {
+          const pruneRes = pruneNegativeTransferAssets(store, job.projectId);
+          if (pruneRes.demotedIds.length > 0 || pruneRes.archivedIds.length > 0) {
+            prunedIds = [...pruneRes.demotedIds, ...pruneRes.archivedIds];
+            try {
+              store.syncMirrorForProject(job.projectId);
+            } catch {
+              // Best-effort mirror sync after periodic negative-transfer pruning
+            }
+            shouldInvalidate = true;
+          }
+        } catch {
+          // Periodic pruning failure must not fail completed consolidation job
+        }
+      }
+
       // Sync L2 workspace projection strictly OUTSIDE any SQLite transaction
-      if (result.needsProjectInvalidation) {
+      if (shouldInvalidate) {
         try {
           projector.syncProject(job.projectId);
         } catch {
@@ -82,14 +106,23 @@ export function startConsolidationWorkerLoop(data: ConsolidationWorkerData): voi
         }
         post({ type: "invalidate_project", projectId: job.projectId });
       }
+
+      const finalResult: ConsolidationResult = prunedIds
+        ? {
+            ...result,
+            prunedAssetIds: [...(result.prunedAssetIds ?? []), ...prunedIds],
+            needsProjectInvalidation: true
+          }
+        : result;
+
       post({
         type: "job_completed",
         jobId: job.jobId,
         projectId: job.projectId,
         episodeId: job.episodeId,
-        result
+        result: finalResult
       });
-      return result;
+      return finalResult;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const backoffMs = job.attempts === 1 ? 5_000 : job.attempts === 2 ? 30_000 : 120_000;
@@ -233,6 +266,20 @@ export function startConsolidationWorkerLoop(data: ConsolidationWorkerData): voi
             // best-effort mirror & workspace projection sync
           }
           post({ type: "sync_done", requestId: msg.requestId, projectId: msg.projectId });
+          break;
+        }
+        case "prune_project": {
+          const result = pruneNegativeTransferAssets(store, msg.projectId);
+          if (result.demotedIds.length > 0 || result.archivedIds.length > 0) {
+            try {
+              store.syncMirrorForProject(msg.projectId);
+              projector.syncProject(msg.projectId);
+            } catch {
+              // best-effort mirror & workspace projection sync
+            }
+            post({ type: "invalidate_project", projectId: msg.projectId });
+          }
+          post({ type: "prune_done", requestId: msg.requestId, result });
           break;
         }
         case "shutdown": {

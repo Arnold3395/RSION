@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
-import type { ConsolidationResult, DriftSweepResult } from "@rsion/reflector";
+import type { ConsolidationResult, DriftSweepResult, PruneResult } from "@rsion/reflector";
 import { generateId } from "@rsion/uhal";
 import type {
   ConsolidationWorkerData,
@@ -100,6 +100,7 @@ export class ConsolidationWorkerHost {
           break;
         case "flush_done":
         case "drift_done":
+        case "prune_done":
         case "sync_done":
         case "shutdown_done": {
           const entry = this.pending.get(msg.requestId);
@@ -187,11 +188,17 @@ export class ConsolidationWorkerHost {
     });
   }
 
-  async flush(filter: { projectId?: string; episodeId?: string } = {}): Promise<{
+  async flush(
+    filter: { projectId?: string; episodeId?: string; timeoutMs?: number } = {}
+  ): Promise<{
     processed: number;
     results: ConsolidationResult[];
   }> {
     await this.readyPromise;
+    const timeoutMs =
+      filter.timeoutMs !== undefined && Number.isFinite(filter.timeoutMs) && filter.timeoutMs > 0
+        ? filter.timeoutMs
+        : 120_000;
     const resp = await this.request<Extract<WorkerToMainMessage, { type: "flush_done" }>>(
       (requestId) => ({
         type: "flush",
@@ -199,9 +206,22 @@ export class ConsolidationWorkerHost {
         projectId: filter.projectId,
         episodeId: filter.episodeId
       }),
-      30_000
+      timeoutMs
     );
     return { processed: resp.processed, results: resp.results };
+  }
+
+  async pruneProject(projectId: string): Promise<PruneResult> {
+    await this.readyPromise;
+    const resp = await this.request<Extract<WorkerToMainMessage, { type: "prune_done" }>>(
+      (requestId) => ({
+        type: "prune_project",
+        requestId,
+        projectId
+      }),
+      30_000
+    );
+    return resp.result;
   }
 
   async checkDrift(

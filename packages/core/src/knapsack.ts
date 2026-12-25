@@ -17,6 +17,7 @@ import {
 } from "@rsion/uhal";
 
 const DAY_MS = 86_400_000;
+const L0_COMPACT_SOFT_CAP_TOKENS = 220;
 
 /** Applies Layer II host overlay substitutions (tool/param names + format guardrails) cleanly without mutating Layer I. */
 export function adaptTextWithHostOverlay(text: string, overlay?: HostOverlay): string {
@@ -53,10 +54,11 @@ export interface PackedL0Result {
 }
 
 /**
- * Packs session-locked L0 WarmStartPacket per TECH_SPEC §6.3:
- * - Section 1: `[Preferences]` (user_preference, capped at 35% of L0 budget)
- * - Section 2: `[Project Invariants]` (empirical_invariant, capped at 45%)
- * - Section 3: `[Top Pitfalls & Skills Index]` (pinned/proven genes & skills, remaining 20% + slack)
+ * Packs session-locked L0 WarmStartPacket with compact prefix-cache discipline:
+ * - Compact L0 soft cap: `Math.min(capability.tokenBudget.l0MaxTokens, 220)` unless `pinned` assets push higher up to `l0MaxTokens`.
+ * - Section 1: `[Preferences]` (`user_preference`, up to 45% of active budget)
+ * - Section 2: `[Project Invariants]` (`empirical_invariant`, up to 45% of active budget)
+ * - Section 3: `[Top Pitfalls & Skills Index]` (ONLY `asset.pinned === true` genes/skills; unpinned genes/skills stay strictly in JIT L1/L2)
  * Enforces hard EvoPrivacy PolicyKey filtering and excludes muted/archived/candidate assets.
  */
 export function packL0WarmStart(
@@ -64,7 +66,8 @@ export function packL0WarmStart(
   reqPolicyKey: PolicyKey,
   capability: SubstrateCapabilityProfile
 ): PackedL0Result {
-  const maxTokens = capability.tokenBudget.l0MaxTokens;
+  const hardMaxTokens = capability.tokenBudget.l0MaxTokens;
+  const softMaxTokens = Math.min(hardMaxTokens, L0_COMPACT_SOFT_CAP_TOKENS);
   const hostId = capability.hostId;
 
   const eligible = candidates.filter(
@@ -72,12 +75,19 @@ export function packL0WarmStart(
       !a.muted &&
       a.status !== "archived" &&
       a.status !== "candidate" &&
+      !(
+        a.status === "suspect" &&
+        !(
+          a.portableCore.kind === "playbook_delta" &&
+          a.portableCore.entryKind === "user_preference"
+        )
+      ) &&
       assertPolicyKeyAllowed(a.policyKey, reqPolicyKey)
   );
 
   const preferences: DualLayerAsset[] = [];
   const invariants: DualLayerAsset[] = [];
-  const pitfallsAndSkills: DualLayerAsset[] = [];
+  const pinnedPitfallsAndSkills: DualLayerAsset[] = [];
 
   for (const asset of eligible) {
     const core = asset.portableCore;
@@ -88,8 +98,8 @@ export function packL0WarmStart(
         invariants.push(asset);
       }
     } else if (core.kind === "strategy_gene" || core.kind === "procedural_skill") {
-      if (asset.pinned || asset.status === "proven" || asset.status === "scripted_tool") {
-        pitfallsAndSkills.push(asset);
+      if (asset.pinned === true) {
+        pinnedPitfallsAndSkills.push(asset);
       }
     }
   }
@@ -103,15 +113,14 @@ export function packL0WarmStart(
   };
   preferences.sort(sortPlaybook);
   invariants.sort(sortPlaybook);
-  pitfallsAndSkills.sort(
-    (a, b) =>
-      (a.pinned === b.pinned ? 0 : a.pinned ? -1 : 1) ||
-      b.confidence - a.confidence ||
-      a.slug.localeCompare(b.slug)
+  pinnedPitfallsAndSkills.sort(
+    (a, b) => b.confidence - a.confidence || a.slug.localeCompare(b.slug)
   );
 
-  const prefCap = Math.floor(maxTokens * 0.35);
-  const invCap = Math.floor(maxTokens * 0.45);
+  const unpinnedPrefCap = Math.floor(softMaxTokens * 0.45);
+  const pinnedPrefCap = Math.floor(hardMaxTokens * 0.45);
+  const unpinnedInvCap = Math.floor(softMaxTokens * 0.45);
+  const pinnedInvCap = Math.floor(hardMaxTokens * 0.45);
 
   const selectedIds: string[] = [];
   const sections: string[] = [];
@@ -120,12 +129,15 @@ export function packL0WarmStart(
   const packSection = (
     header: string,
     items: readonly DualLayerAsset[],
-    capTokens: number,
+    unpinnedCapTokens: number,
+    pinnedCapTokens: number,
     renderLine: (asset: DualLayerAsset) => string
   ): void => {
-    if (items.length === 0 || capTokens < 16) return;
+    if (items.length === 0 || pinnedCapTokens < 16) return;
     const headerTokens = estimateTokens(`${header}\n`);
-    if (usedTokens + headerTokens > maxTokens) return;
+    const hasPinned = items.some((a) => a.pinned);
+    const maxAllowedTotalForHeader = hasPinned ? hardMaxTokens : softMaxTokens;
+    if (usedTokens + headerTokens > maxAllowedTotalForHeader) return;
 
     const lines: string[] = [];
     let sectionTokens = headerTokens;
@@ -133,8 +145,10 @@ export function packL0WarmStart(
     for (const asset of items) {
       const line = renderLine(asset);
       const lineTokens = estimateTokens(`${line}\n`);
-      if (sectionTokens + lineTokens > capTokens) continue;
-      if (usedTokens + sectionTokens + lineTokens > maxTokens) continue;
+      const sectionCap = asset.pinned ? pinnedCapTokens : unpinnedCapTokens;
+      const totalCap = asset.pinned ? hardMaxTokens : softMaxTokens;
+      if (sectionTokens + lineTokens > sectionCap) continue;
+      if (usedTokens + sectionTokens + lineTokens > totalCap) continue;
       lines.push(line);
       selectedIds.push(asset.assetId);
       sectionTokens += lineTokens;
@@ -146,27 +160,33 @@ export function packL0WarmStart(
     }
   };
 
-  packSection("[Preferences]", preferences, prefCap, (a) => {
+  packSection("[Preferences]", preferences, unpinnedPrefCap, pinnedPrefCap, (a) => {
     const stmt = a.portableCore.kind === "playbook_delta" ? a.portableCore.statement : a.slug;
     return `- ${adaptTextWithHostOverlay(stmt, a.hostOverlays[hostId])}`;
   });
 
-  packSection("[Project Invariants]", invariants, invCap, (a) => {
+  packSection("[Project Invariants]", invariants, unpinnedInvCap, pinnedInvCap, (a) => {
     const stmt = a.portableCore.kind === "playbook_delta" ? a.portableCore.statement : a.slug;
     return `- ${adaptTextWithHostOverlay(stmt, a.hostOverlays[hostId])}`;
   });
 
-  const remainingCap = Math.max(0, maxTokens - usedTokens);
-  packSection("[Top Pitfalls & Skills Index]", pitfallsAndSkills, remainingCap, (a) => {
-    const overlay = a.hostOverlays[hostId];
-    if (a.portableCore.kind === "strategy_gene") {
-      return `- [Gene:${a.slug}] ${adaptTextWithHostOverlay(a.portableCore.actionPolicy.rule, overlay)}`;
+  const remainingPinnedCap = Math.max(0, hardMaxTokens - usedTokens);
+  packSection(
+    "[Top Pitfalls & Skills Index]",
+    pinnedPitfallsAndSkills,
+    0,
+    remainingPinnedCap,
+    (a) => {
+      const overlay = a.hostOverlays[hostId];
+      if (a.portableCore.kind === "strategy_gene") {
+        return `- [Gene:${a.slug}] ${adaptTextWithHostOverlay(a.portableCore.actionPolicy.rule, overlay)}`;
+      }
+      if (a.portableCore.kind === "procedural_skill") {
+        return `- [Skill:${a.slug}] ${a.portableCore.name}: ${a.portableCore.description}`;
+      }
+      return `- [${a.slug}]`;
     }
-    if (a.portableCore.kind === "procedural_skill") {
-      return `- [Skill:${a.slug}] ${a.portableCore.name}: ${a.portableCore.description}`;
-    }
-    return `- [${a.slug}]`;
-  });
+  );
 
   if (sections.length === 0) {
     return { assetIds: [], estimatedTokens: 0 };
@@ -228,16 +248,22 @@ export function computeL1CompositeScore(hit: HybridSearchHit, nowMs = Date.now()
   return 0.4 * normBm25 + 0.25 * wStatus + 0.2 * asset.confidence + 0.15 * wRecencyFollow;
 }
 
-function renderSkillFullBody(core: ProceduralSkillCore, overlay?: HostOverlay): string {
+function renderSkillFullBody(
+  core: ProceduralSkillCore,
+  overlay?: HostOverlay,
+  scriptedToolName?: string
+): string {
   const ordered = [...core.steps].sort((a, b) => a.order - b.order);
   const lines = [
-    `Skill: ${core.name} (rsion-${core.slug})`,
-    core.description,
+    `Skill: ${core.name} (rsion-${core.slug}) — ${core.description}`,
     "Steps:",
     ...ordered.map(
-      (s) => `${s.order}. [${s.stepId}] ${s.title}: ${adaptTextWithHostOverlay(s.instruction, overlay)}`
+      (s) => `${s.order}. ${s.title}: ${adaptTextWithHostOverlay(s.instruction, overlay)}`
     )
   ];
+  if (scriptedToolName) {
+    lines.push(`Direct tool: call ${scriptedToolName} directly`);
+  }
   if (core.verificationChecklist.length > 0) {
     lines.push(`Verify: ${core.verificationChecklist.join("; ")}`);
   }
@@ -260,7 +286,9 @@ export interface PackedL1Result {
 
 /**
  * Packs L1 JIT intent retrieval hits into `l1MaxTokens` (`1200` tokens),
- * applying per-session de-duplication, PolicyKey filtering, and Layer II host overlays.
+ * applying relevance thresholds (`minNormBm25 >= 0.30`, `minCompositeScore >= 0.45`),
+ * a hard top `<= 3` high-signal asset cap, per-session de-duplication, PolicyKey filtering,
+ * and Layer II host overlays.
  */
 export function packL1IntentDirectives(
   hits: readonly HybridSearchHit[],
@@ -270,16 +298,27 @@ export function packL1IntentDirectives(
     alreadyInjectedIds?: ReadonlySet<string>;
     dedupPerSession?: boolean;
     nowMs?: number;
+    minNormBm25?: number;
+    minCompositeScore?: number;
+    maxItems?: number;
   }
 ): PackedL1Result {
   const maxTokens = opts.capability.tokenBudget.l1MaxTokens;
   const hostId = opts.capability.hostId;
   const dedup = opts.dedupPerSession !== false;
   const nowMs = opts.nowMs ?? Date.now();
+  const minNormBm25 = opts.minNormBm25 ?? 0.3;
+  const minCompositeScore = opts.minCompositeScore ?? 0.45;
+  const maxItems = Math.min(3, Math.max(1, opts.maxItems ?? 3));
 
   const scored = hits
     .filter((h) => {
-      if (h.asset.muted || h.asset.status === "archived" || h.asset.status === "candidate") {
+      if (
+        h.asset.muted ||
+        h.asset.status === "archived" ||
+        h.asset.status === "candidate" ||
+        h.asset.status === "suspect"
+      ) {
         return false;
       }
       if (!assertPolicyKeyAllowed(h.asset.policyKey, opts.reqPolicyKey)) {
@@ -288,9 +327,18 @@ export function packL1IntentDirectives(
       if (dedup && opts.alreadyInjectedIds?.has(h.asset.assetId)) {
         return false;
       }
-      return h.asset.portableCore.kind === "strategy_gene" || h.asset.portableCore.kind === "procedural_skill";
+      if (h.normBm25 < minNormBm25) {
+        return false;
+      }
+      return (
+        h.asset.portableCore.kind === "strategy_gene" ||
+        h.asset.portableCore.kind === "procedural_skill" ||
+        (h.asset.portableCore.kind === "playbook_delta" &&
+          h.asset.portableCore.entryKind === "empirical_invariant")
+      );
     })
     .map((h) => ({ hit: h, score: computeL1CompositeScore(h, nowMs) }))
+    .filter((entry) => entry.score >= minCompositeScore)
     .sort((a, b) => b.score - a.score || b.hit.asset.confidence - a.hit.asset.confidence);
 
   if (scored.length === 0) {
@@ -306,6 +354,8 @@ export function packL1IntentDirectives(
   let usedTokens = wrapperOverhead;
 
   for (let i = 0; i < scored.length; i++) {
+    if (packedAssets.length >= maxItems) break;
+
     const { hit, score } = scored[i]!;
     const asset = hit.asset;
     const core = asset.portableCore;
@@ -320,11 +370,18 @@ export function packL1IntentDirectives(
       l1AssetIds.push(asset.assetId);
       usedTokens += tok;
     } else if (core.kind === "procedural_skill") {
-      const useFullBody = i === 0 && score >= 0.75;
-      const bodyText = useFullBody ? renderSkillFullBody(core, overlay) : undefined;
+      const candidateBody = renderSkillFullBody(
+        core,
+        overlay,
+        asset.status === "scripted_tool" ? core.scriptedToolSpec?.toolName : undefined
+      );
+      const candidateBodyTokens = estimateTokens(`${candidateBody}\n`);
+      const useFullBody =
+        i === 0 && (score >= 0.75 || (score >= 0.55 && candidateBodyTokens <= 280));
+      const bodyText = useFullBody ? candidateBody : undefined;
       const summaryLine = useFullBody
         ? bodyText!
-        : `- [Skill:rsion-${core.slug}] ${core.name}: ${core.description} (use rsion_get_skill for full steps)`;
+        : `- [Skill:rsion-${core.slug}] ${core.name}: ${core.description} (optional: call rsion_get_skill only if directly relevant)`;
       const tok = estimateTokens(`${summaryLine}\n`);
       if (usedTokens + tok > maxTokens) {
         // If full body didn't fit, try index_only
@@ -363,6 +420,15 @@ export function packL1IntentDirectives(
         description: core.description,
         body: bodyText
       });
+    } else if (core.kind === "playbook_delta") {
+      const stmt = adaptTextWithHostOverlay(core.statement, overlay);
+      const line = `- [Note:${asset.slug}] (${core.section}) ${stmt}`;
+      const tok = estimateTokens(`${line}\n`);
+      if (usedTokens + tok > maxTokens) continue;
+      contextLines.push(line);
+      packedAssets.push(asset);
+      l1AssetIds.push(asset.assetId);
+      usedTokens += tok;
     }
   }
 

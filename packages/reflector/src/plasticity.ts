@@ -1,5 +1,6 @@
 import type { CloudRouter } from "@rsion/cloud-router";
-import { compareDriftAnchors } from "@rsion/scope";
+import { compareDriftAnchors, isManifestDriftSensitiveAsset } from "@rsion/scope";
+import { validateSafeRegex, validateScriptedToolSpec } from "@rsion/security";
 import type { RsionStore } from "@rsion/storage";
 import {
   DualLayerAssetSchema,
@@ -14,7 +15,10 @@ import {
   type SkillStep
 } from "@rsion/uhal";
 import type { EpisodeBundle } from "@rsion/verifiers";
-import { evaluateAdmissionGates } from "./admission.js";
+import {
+  evaluateAdmissionGates,
+  hasGenePatternMatchingOkActionInProject
+} from "./admission.js";
 
 export interface DriftSweepResult {
   readonly projectId: string;
@@ -60,7 +64,7 @@ export function checkAndMarkDrift(
       continue;
     }
 
-    if (cmp.hasEnvironmentDrift) {
+    if (cmp.hasEnvironmentDrift && isManifestDriftSensitiveAsset(asset)) {
       store.updateAssetStatus(asset.assetId, "suspect");
       markedSuspectIds.push(asset.assetId);
     } else if (cmp.hasModelDrift) {
@@ -101,7 +105,8 @@ function computeAvgSkillFollowRatio(core: ProceduralSkillCore): number {
  * - Promotes `shadow -> active` after >=2 hits with >=80% success.
  * - Restores `suspect -> active` on verified pass (refreshing drift anchor snapshot).
  * - Promotes `active -> proven` after >=3 hits, >=85% success, breakEven >= 1.0, and skill follow >= 0.75.
- * - Promotes `proven -> scripted_tool` when `scriptedToolSpec` exists, >=5 hits, >=95% success.
+ *   Also upgrades `strategy_gene` `actionPolicy.mode` to `"block_recommended"` when `failCount === 0` and safe patterns exist.
+ * - Promotes `proven -> scripted_tool` when valid `scriptedToolSpec` exists, >=3 hits, >=90% success.
  * - Demotes underperforming `active`/`proven` assets (`hitCount >= 3 && successRate < 0.5`)
  *   to `patching` (skills), `suspect`, or `archived` (`< 0.25 && hitCount >= 4`).
  */
@@ -143,7 +148,27 @@ export function recordOutcomeAndTransition(
     const skillFollowOk =
       updated.portableCore.kind !== "procedural_skill" ||
       computeAvgSkillFollowRatio(updated.portableCore) >= 0.75;
-    if (hitCount >= 3 && successRate >= 0.85 && updated.breakEvenRatio >= 1.0 && skillFollowOk) {
+    const hasValidScriptedTool =
+      updated.portableCore.kind === "procedural_skill" &&
+      Boolean(updated.portableCore.scriptedToolSpec) &&
+      validateScriptedToolSpec(updated.portableCore.scriptedToolSpec!).valid;
+    const fastTrackScriptedSkill =
+      hasValidScriptedTool &&
+      hitCount >= 2 &&
+      successRate >= 0.9 &&
+      updated.failCount === 0 &&
+      (updated.negativeTransferCount ?? 0) === 0 &&
+      skillFollowOk;
+    if (
+      fastTrackScriptedSkill ||
+      (hitCount >= 3 &&
+        successRate >= 0.85 &&
+        (updated.breakEvenRatio >= 1.0 ||
+          (updated.failCount === 0 &&
+            (updated.negativeTransferCount ?? 0) === 0 &&
+            updated.successCount >= 3)) &&
+        skillFollowOk)
+    ) {
       next = "proven";
     } else if (!params.succeeded && !updated.pinned) {
       if (hitCount >= 4 && successRate < 0.25) {
@@ -156,8 +181,9 @@ export function recordOutcomeAndTransition(
     if (
       updated.portableCore.kind === "procedural_skill" &&
       updated.portableCore.scriptedToolSpec &&
-      hitCount >= 5 &&
-      successRate >= 0.95
+      hitCount >= 3 &&
+      successRate >= 0.9 &&
+      validateScriptedToolSpec(updated.portableCore.scriptedToolSpec).valid
     ) {
       next = "scripted_tool";
     } else if (!params.succeeded && !updated.pinned && hitCount >= 3 && successRate < 0.5) {
@@ -170,6 +196,46 @@ export function recordOutcomeAndTransition(
     const refreshAnchors =
       prev === "suspect" && next === "active" ? params.currentDriftAnchors : undefined;
     finalAsset = store.updateAssetStatus(assetId, next, refreshAnchors) ?? updated;
+
+    // When a strategy_gene promotes active -> proven with zero failures, safe patterns,
+    // and NO pattern matching any passing `status === "ok"` action in recent episodes,
+    // upgrade actionPolicy.mode to block_recommended for runtime L2 PreActionGuard blocking.
+    if (
+      prev === "active" &&
+      next === "proven" &&
+      finalAsset.portableCore.kind === "strategy_gene" &&
+      finalAsset.failCount === 0 &&
+      finalAsset.portableCore.actionPolicy.mode !== "block_recommended"
+    ) {
+      const safePatterns = finalAsset.portableCore.commandOrActionPatterns.filter(
+        (p) => p.trim().length > 0 && validateSafeRegex(p).safe
+      );
+      if (
+        safePatterns.length > 0 &&
+        !hasGenePatternMatchingOkActionInProject(
+          store,
+          finalAsset.projectId,
+          safePatterns,
+          finalAsset.portableCore.triggerCategories
+        )
+      ) {
+        const promotedGene: DualLayerAsset = {
+          ...finalAsset,
+          version: finalAsset.version + 1,
+          portableCore: {
+            ...finalAsset.portableCore,
+            actionPolicy: {
+              ...finalAsset.portableCore.actionPolicy,
+              mode: "block_recommended"
+            }
+          },
+          updatedAt: Date.now()
+        };
+        finalAsset = store.upsertAsset(promotedGene, {
+          changeReason: "roversi_promote_proven_block_recommended"
+        }).asset;
+      }
+    }
   }
 
   return {
@@ -178,6 +244,79 @@ export function recordOutcomeAndTransition(
     nextStatus: next,
     transitioned: next !== prev,
     asset: finalAsset
+  };
+}
+
+export interface PruneResult {
+  projectId: string;
+  demotedIds: string[];
+  archivedIds: string[];
+  evaluatedCount: number;
+}
+
+const DEMOTION_STEP: Partial<Record<AssetStatus, AssetStatus>> = {
+  scripted_tool: "proven",
+  proven: "active",
+  active: "suspect",
+  suspect: "archived",
+  shadow: "archived",
+  patching: "archived",
+  candidate: "archived"
+};
+
+/**
+ * RRSI Negative-Transfer Pruner (TECH_SPEC §9.4):
+ * Demotes non-pinned assets with `negativeTransferCount >= 2`,
+ * `(totalInterventions >= 3 && avgOutcomeDelta < -0.25)`, or ignored skills
+ * `(totalRuns >= 3 && avgFollowRatio < 0.35)` along `proven -> active -> suspect -> archived`.
+ */
+export function pruneNegativeTransferAssets(store: RsionStore, projectId: string): PruneResult {
+  const assets = store.listAssets({ projectId, includeMuted: false, limit: 500 });
+  const demotedIds: string[] = [];
+  const archivedIds: string[] = [];
+  let evaluatedCount = 0;
+
+  for (const asset of assets) {
+    if (asset.status === "archived") continue;
+    evaluatedCount++;
+    if (asset.pinned) continue;
+
+    const isProtectedPreference =
+      asset.portableCore.kind === "playbook_delta" &&
+      asset.portableCore.entryKind === "user_preference" &&
+      asset.failCount < 2;
+    if (isProtectedPreference) {
+      continue;
+    }
+
+    const metrics = store.getAssetInterventionMetrics(asset.assetId);
+    const hasRepeatedNegativeTransfer = (asset.negativeTransferCount ?? 0) >= 2;
+    const hasNegativeRoi = metrics.totalInterventions >= 3 && metrics.avgOutcomeDelta < -0.25;
+    const isIgnoredSkill =
+      asset.portableCore.kind === "procedural_skill" &&
+      asset.portableCore.coverageStats.totalRuns >= 3 &&
+      computeAvgSkillFollowRatio(asset.portableCore) < 0.35;
+
+    if (!hasRepeatedNegativeTransfer && !hasNegativeRoi && !isIgnoredSkill) {
+      continue;
+    }
+
+    const nextStatus = DEMOTION_STEP[asset.status] ?? "archived";
+    const updated = store.updateAssetStatus(asset.assetId, nextStatus);
+    if (updated) {
+      if (nextStatus === "archived") {
+        archivedIds.push(asset.assetId);
+      } else {
+        demotedIds.push(asset.assetId);
+      }
+    }
+  }
+
+  return {
+    projectId,
+    demotedIds,
+    archivedIds,
+    evaluatedCount
   };
 }
 

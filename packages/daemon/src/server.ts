@@ -554,11 +554,18 @@ export async function startRsionDaemon(
           });
           if (q) {
             const needle = q.toLowerCase();
-            assets = assets.filter(
-              (a) =>
-                a.slug.toLowerCase().includes(needle) ||
-                JSON.stringify(a.portableCore).toLowerCase().includes(needle)
-            );
+            const stripped = needle.replace(/^rsion-/, "");
+            assets = assets.filter((a) => {
+              const slugLower = a.slug.toLowerCase();
+              const serialized = JSON.stringify(a.portableCore).toLowerCase();
+              return (
+                slugLower.includes(needle) ||
+                `rsion-${slugLower}`.includes(needle) ||
+                (stripped.length > 0 &&
+                  (slugLower.includes(stripped) || serialized.includes(stripped))) ||
+                serialized.includes(needle)
+              );
+            });
           }
           sendJson(res, 200, { assets });
           return;
@@ -577,9 +584,15 @@ export async function startRsionDaemon(
             if (projHint) {
               asset = store.getAssetBySlug(projHint, idOrSlug);
             } else {
+              const stripped = idOrSlug.replace(/^rsion-/i, "");
               asset = store
                 .listAssets({ includeMuted: true, limit: 500 })
-                .find((a) => a.slug === idOrSlug);
+                .find(
+                  (a) =>
+                    a.slug === idOrSlug ||
+                    (stripped.length > 0 && a.slug === stripped) ||
+                    `rsion-${a.slug}` === idOrSlug
+                );
             }
           }
           if (!asset) {
@@ -715,6 +728,11 @@ export async function startRsionDaemon(
           await writeBuffer.drain(1000);
           const projectId = typeof body["projectId"] === "string" ? body["projectId"] : undefined;
           const episodeId = typeof body["episodeId"] === "string" ? body["episodeId"] : undefined;
+          const rawTimeout = body["timeoutMs"];
+          const timeoutMs =
+            typeof rawTimeout === "number" && Number.isFinite(rawTimeout)
+              ? Math.max(1_000, Math.min(300_000, Math.trunc(rawTimeout)))
+              : 120_000;
 
           // If caller passed a specific episodeId not yet queued, enqueue it first
           if (episodeId) {
@@ -731,13 +749,27 @@ export async function startRsionDaemon(
             }
           }
 
-          const flushed = await worker.flush({ projectId, episodeId });
+          const flushed = await worker.flush({ projectId, episodeId, timeoutMs });
           for (const r of flushed.results) {
-            if (r.needsProjectInvalidation) {
+            if (r.needsProjectInvalidation || (r.prunedAssetIds && r.prunedAssetIds.length > 0)) {
               engine.invalidateProject(r.projectId);
             }
           }
           sendJson(res, 200, flushed);
+          return;
+        }
+
+        if (method === "POST" && pathname === "/v1/reflect/prune") {
+          const projectId = typeof body["projectId"] === "string" ? body["projectId"].trim() : "";
+          if (!projectId) {
+            sendJson(res, 400, { error: "projectId is required" });
+            return;
+          }
+          const result = await worker.pruneProject(projectId);
+          if (result.demotedIds.length > 0 || result.archivedIds.length > 0) {
+            engine.invalidateProject(projectId);
+          }
+          sendJson(res, 200, result);
           return;
         }
 

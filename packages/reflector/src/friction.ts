@@ -77,15 +77,19 @@ export function factorFailureDomain(
 }
 
 function isLowSignalNoisyOutput(obs: EnvironmentObservationEvent): boolean {
-  if (obs.rawTokenCount <= 3000) return false;
   const text = obs.outputSnippetRedacted;
-  if (!text) return true;
+  if (obs.rawTokenCount <= 1200) return false;
+  if (!text) return obs.rawTokenCount > 3000;
   const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  if (lines.length < 10) return true;
+  if (lines.length < 10) return obs.rawTokenCount > 3000;
   const unique = new Set(lines.map((l) => l.trim()));
   const uniqueRatio = unique.size / lines.length;
-  // >50% repeated lines OR huge output with tiny unique information density
-  return uniqueRatio < 0.5 || obs.rawTokenCount > 5000;
+  // Highly repetitive multi-line trace/log flood (e.g. piped via head/tail): catch from >=1200 tokens
+  if (lines.length >= 20 && uniqueRatio < 0.35) {
+    return true;
+  }
+  // General oversized low-signal output threshold (>3000 tokens)
+  return obs.rawTokenCount > 3000 && (uniqueRatio < 0.5 || obs.rawTokenCount > 5000);
 }
 
 /**
@@ -106,6 +110,8 @@ export function analyzeEpisodeFriction(
   const paired: Array<{ action?: AgentActionEvent; obs: EnvironmentObservationEvent }> = [];
   const userCorrections: UserIntentOrSteeringEvent[] = [];
   const failingSkillIds = new Set<string>();
+  const latestCoverageBySkill = new Map<string, NonNullable<InterventionTelemetryEvent["coverageSteps"]>>();
+  const failedSkillSteps = new Set<string>();
   let actionCount = 0;
 
   for (const ev of events) {
@@ -125,17 +131,26 @@ export function analyzeEpisodeFriction(
       case "InterventionTelemetry": {
         const steps = ev.coverageSteps;
         if (steps && steps.length > 0) {
-          const failed = steps.filter((s) => s.state === "failed").length;
-          const followed = steps.filter((s) => s.state === "followed").length;
-          const ratio = followed / steps.length;
-          if (failed > 0 || ratio < 0.6) {
-            failingSkillIds.add(ev.assetId);
+          if (steps.some((s) => s.state === "failed")) {
+            failedSkillSteps.add(ev.assetId);
           }
+          latestCoverageBySkill.set(ev.assetId, steps);
         }
         break;
       }
       default:
         break;
+    }
+  }
+
+  for (const assetId of failedSkillSteps) {
+    failingSkillIds.add(assetId);
+  }
+  for (const [assetId, steps] of latestCoverageBySkill.entries()) {
+    if (steps.length === 0) continue;
+    const followed = steps.filter((s) => s.state === "followed").length;
+    if (followed / steps.length < 0.6) {
+      failingSkillIds.add(assetId);
     }
   }
 
