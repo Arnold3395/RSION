@@ -2169,4 +2169,59 @@ describe("@rsion/core — FastPathEngine", () => {
     });
     expect(turn1ExplicitPref.steeringSignal).toBe("correction");
   });
+
+  it("packL0WarmStart prioritizes commands/pitfalls ahead of narrow file-specific architecture notes and caps them at 2", () => {
+    const now = Date.now();
+    const projectId = "git:github.com/org/l0-pack-cap";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const mkPb = (
+      id: string,
+      section: "architecture" | "commands" | "pitfalls",
+      statement: string,
+      priority: number
+    ): DualLayerAsset =>
+      DualLayerAssetSchema.parse({
+        assetId: id,
+        projectId,
+        assetType: "playbook_delta",
+        slug: id.replace(/_/g, "-"),
+        nicheBucket: `${section}:${id}`,
+        status: "active",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "playbook_delta",
+          entryKind: "empirical_invariant",
+          section,
+          statement,
+          rationale: "Verified",
+          priority,
+          tokenEstimate: 14,
+          verifiedEvidenceRef: { episodeId: "ep1", verifierId: "cli_code_git", outcome: "verified_pass" }
+        },
+        confidence: 0.92,
+        pinned: false,
+        createdAt: now,
+        updatedAt: now
+      });
+
+    const candidates: DualLayerAsset[] = [
+      mkPb("arch_1", "architecture", "src/_pytest/capture.py owns EncodedFile", 95),
+      mkPb("arch_2", "architecture", "src/_pytest/skipping.py owns mark hooks", 94),
+      mkPb("arch_3", "architecture", "src/_pytest/python.py owns getmodpath", 93),
+      mkPb("arch_4", "architecture", "src/_pytest/reports.py owns serialization", 92),
+      mkPb("cmd_1", "commands", "Run pytest -q without shell glob expansion", 70),
+      mkPb("pitfall_1", "pitfalls", "Never mutate fixture registry mid-run", 65)
+    ];
+
+    const packed = packL0WarmStart(candidates, pk, PI_L4_CAPABILITY);
+    expect(packed.assetIds).toContain("cmd_1");
+    expect(packed.assetIds).toContain("pitfall_1");
+    const archIncluded = packed.assetIds.filter((id) => id.startsWith("arch_"));
+    expect(archIncluded.length).toBeLessThanOrEqual(2);
+    expect(packed.directive?.content.indexOf("cmd_1")).toBe(-1); // statement, not id
+    expect(packed.directive?.content.indexOf("Run pytest -q")).toBeLessThan(
+      packed.directive?.content.indexOf("src/_pytest/") ?? Number.MAX_SAFE_INTEGER
+    );
+  });
 });

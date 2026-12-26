@@ -1173,5 +1173,83 @@ describe("@rsion/storage", () => {
     const traceFilter = idx.observationFilters.find((f) => f.asset.assetId === "plugin-trace-multiline");
     expect(traceFilter?.contentRegex?.flags).toContain("m");
     expect(traceFilter?.contentRegex?.test("DIAGNOSTICS_START\n[TRACE] line 2\nERROR")).toBe(true);
+
+    // Long SWE-bench-style prompt with container boilerplate + CamelCase/snake_case symbol recalls matching capture playbook and rejects skipping playbook
+    const sweProj = "git:github.com/pytest-dev/pytest";
+    const swePk: PolicyKey = { projectId: sweProj, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+    store.upsertProject({ projectId: sweProj, resolverType: "git_repo" });
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "pb-swe-capture",
+        projectId: sweProj,
+        assetType: "playbook_delta",
+        slug: "capture-encodedfile-pickling",
+        nicheBucket: "arch:capture",
+        status: "active",
+        version: 1,
+        policyKey: swePk,
+        portableCore: {
+          kind: "playbook_delta",
+          entryKind: "empirical_invariant",
+          section: "architecture",
+          statement:
+            "src/_pytest/capture.py owns EncodedFile and capfd binary write behavior; verify with testing/test_capture.py via pytest",
+          rationale: "Verified capture fix",
+          priority: 80,
+          tokenEstimate: 22,
+          verifiedEvidenceRef: { episodeId: "ep-cap", verifierId: "cli_code_git", outcome: "verified_pass" }
+        },
+        confidence: 0.94,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_swe_cap" }
+    );
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "pb-swe-skipping",
+        projectId: sweProj,
+        assetType: "playbook_delta",
+        slug: "skipping-report-hook",
+        nicheBucket: "arch:skipping",
+        status: "active",
+        version: 1,
+        policyKey: swePk,
+        portableCore: {
+          kind: "playbook_delta",
+          entryKind: "empirical_invariant",
+          section: "architecture",
+          statement:
+            "src/_pytest/skipping.py owns xfail/skip report outcomes in pytest_runtest_makereport; testing/test_skipping.py",
+          rationale: "Verified skip fix",
+          priority: 80,
+          tokenEstimate: 22,
+          verifiedEvidenceRef: { episodeId: "ep-skip", verifierId: "cli_code_git", outcome: "verified_pass" }
+        },
+        confidence: 0.94,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_swe_skip" }
+    );
+    const swePrompt = [
+      "Repository: pytest-dev/pytest (pytest-dev__pytest-5262)",
+      "Test execution environment: Docker container ab0077e93662700c66b140c2386cefb0 has your workspace src/ directory live-mounted at /testbed/src.",
+      "To run Python or pytest inside the official testbed environment, ALWAYS run:",
+      "  docker exec ab0077e93662700c66b140c2386cefb0 /opt/miniconda3/envs/testbed/bin/pytest testing/test_capture.py",
+      "",
+      "GitHub Issue Description:",
+      "_pytest.capture.EncodedFile mode should not include 'b' when writing text to capfd or capsysbinary stream.",
+      "Instructions: Inspect relevant source files and verify cleanly without modifying tests."
+    ].join("\n");
+    const sweToks = tokenizeSearchQuery(swePrompt);
+    expect(sweToks.pathEntityTokens).not.toContain("miniconda3");
+    expect(sweToks.symbolTokens).toContain("encodedfile");
+    const sweHits = store.searchAssets({ projectId: sweProj, policyKey: swePk, query: swePrompt });
+    const capHit = sweHits.find((h) => h.asset.assetId === "pb-swe-capture");
+    expect(capHit).toBeDefined();
+    expect(capHit!.normBm25).toBeGreaterThanOrEqual(0.3);
+    expect(sweHits.some((h) => h.asset.assetId === "pb-swe-skipping")).toBe(false);
   });
 });

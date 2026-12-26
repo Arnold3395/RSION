@@ -811,6 +811,7 @@ export async function planEpisodeReflection(params: {
   existingSkills?: readonly { slug: string; name: string; description: string }[];
   shouldRunSkillDistill?: boolean;
   failingSkillSlug?: string;
+  hasUncoveredNoisyOutput?: boolean;
 }): Promise<ReflectionPlanResult> {
   const portableChains = params.analysis.recoveryChains.filter(
     (c) => c.failureDomain === "portable_core"
@@ -843,7 +844,9 @@ export async function planEpisodeReflection(params: {
     (params.analysis.hasErrorRecovery && portableChains.length > 0) ||
     Boolean(params.shouldRunSkillDistill) ||
     params.analysis.isMultiStepVerified;
-  const needFilter = params.analysis.hasOversizedNoisyOutput;
+  const needFilter =
+    (params.hasUncoveredNoisyOutput ?? params.analysis.hasOversizedNoisyOutput) &&
+    params.analysis.hasOversizedNoisyOutput;
   const needSkill = Boolean(params.shouldRunSkillDistill);
   const hasCoverageFailure = params.analysis.hasSkillCoverageFailure;
 
@@ -899,10 +902,10 @@ export async function planEpisodeReflection(params: {
     "You are RSION's Unified Reflection Planner. Produce one concise delta plan covering genes, playbookEntries, filterPlugin, and skillAction. " +
     DELTA_RULES_SHARED +
     " RULES PER TYPE: " +
-    "1) strategy_gene.commandOrActionPatterns MUST be ReDoS-safe regexes matching ONLY the FAILING/ANTI-PATTERN command or parameter from <failed_command> (NEVER positive workflow steps like 'Create src/handlers/<op>.mjs'); set actionMode='block_recommended' only for high-confidence (>=0.85) failing patterns. " +
+    "1) strategy_gene.commandOrActionPatterns MUST be concise, unanchored ReDoS-safe regexes matching ONLY the failing command/flag anti-pattern from <failed_command> while clearly distinguishing it from the verified fix (NEVER overly rigid full-line '^...$' patterns and NEVER positive workflow steps like 'Create src/handlers/<op>.mjs'); set actionMode='block_recommended' only for high-confidence (>=0.85) failing patterns. " +
     "2) playbookEntries statements MUST be <= 180 chars and strictly non-duplicate deltas vs <existing_playbooks>. Whenever <user_correction> contains permanent user/team preferences (code headers, exports, reply formatting), emit dedicated playbookEntries with entryKind='user_preference' preserving every exact literal string verbatim. NEVER store ephemeral per-task identifiers (Docker container IDs, single GitHub issue/PR/ticket IDs) or one-off harness instructions as user_preference. On verified multi-step codebase tasks (even with zero errors), emit <= 1 concise empirical_invariant (section='architecture' or 'domain_rules' or 'commands') capturing a non-obvious reusable repo invariant: exact subsystem source file path -> class/function responsibility & matching test file/command (skip if trivial or already in <existing_playbooks>). " +
     "3) filterPlugin (only when <need_filter>true</need_filter>) must use <= 5 safe regexes, preserve ERROR/FAIL/Exception signals, match the noisy log prefix in contentSignatureRegex (e.g. '\\[TRACE\\]'), and either set canonicalActionRegex=null when contentSignatureRegex is specific OR use an unanchored noisy subcommand substring (e.g. 'diagnose', NEVER '^...$' and NEVER incidental commands like 'ls' or 'cd'). " +
-    "4) Set skillAction='pin_patch' if <has_coverage_failure>true</has_coverage_failure>; 'create'/'update_existing' only for reusable >=5-step non-trivial workflows; otherwise 'none'.";
+    "4) Set skillAction='pin_patch' if <has_coverage_failure>true</has_coverage_failure>. Pick skillAction='create' or 'update_existing' ONLY when <need_skill>true</need_skill> (or when replacing a suspect skill in <existing_skills>) for a reusable >=5-step non-trivial workflow; when <need_skill>false</need_skill> or <existing_skills> already covers the subsystem cleanly, ALWAYS set skillAction='none'.";
 
   const invoke = await params.router.tryInvokeStructured({
     tier: "tier1",
@@ -1123,7 +1126,7 @@ export async function distillContrastiveSkill(params: {
   const systemPrompt =
     "You are RSION's Contrastive Skill Distiller (SKILL-KD). Contrast failed attempts against the verified successful path to produce <= 4 concise, high-leverage action-delta steps (<= 160 chars per instruction, compact total <= 240 tokens). " +
     DELTA_RULES_SHARED +
-    " Preserve exact file paths and extensions verbatim (.mjs/.ts/.sh) while parameterizing target names (<name>/<op>/<service>). Populate scriptedTool ONLY when the workflow's core verification or rebuild step uses a deterministic allowlisted binary (node, pnpm, npm, git, vitest, pytest, cargo, go), with timeoutMs MUST be an integer between 500 and 30000; otherwise set scriptedTool=null." +
+    " When the workflow already passed external verification cleanly, calibrate confidence in 0.80-0.95 (do not emit under-confident 0.50-0.65 scores). Preserve exact file paths and extensions verbatim (.mjs/.ts/.sh) while parameterizing target names (<name>/<op>/<service>). Populate scriptedTool ONLY when the workflow's core verification or rebuild step uses a deterministic allowlisted binary (node, pnpm, npm, git, vitest, pytest, cargo, go), with timeoutMs MUST be an integer between 500 and 30000; otherwise set scriptedTool=null." +
     (existingSkillsTag
       ? " If this episode refines one of <existing_skills>, reuse its exact slug so RSION updates it in place instead of duplicating."
       : "");

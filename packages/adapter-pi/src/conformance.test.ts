@@ -480,4 +480,91 @@ describe("@rsion/adapter-pi — L4 Native Substrate Conformance & Lifecycle", ()
     expect(text.match(/UNIQUE_SKILL_BODY_MARKER/g)).toHaveLength(1);
     expect(text).toContain("EXTRA_UNCOVERED_SKILL");
   });
+
+  it("delivers PreActionGuard warn advisories in the matching tool_result content and clears once consumed", async () => {
+    const stub = await createStubDaemonServer();
+    openStubs.push(stub);
+
+    stub.addPreActionGuard((req) =>
+      String(req.params["command"] ?? "").includes("cat legacy.log")
+        ? {
+            kind: "PreActionGuard",
+            interventionId: "int-warn-pi",
+            severity: "advisory",
+            message: "Avoid reading raw legacy.log directly",
+            suggestedFix: "Use tail -n 20 legacy.log instead",
+            assetId: "gene-warn-1",
+            assetVersion: 1
+          }
+        : null
+    );
+
+    const host = new MockPiHost();
+    createRsionPiExtension({
+      clientOptions: { baseUrl: stub.url, authToken: stub.authToken, fastPathTimeoutMs: 2000 },
+      explicitProjectId: "custom:pi-warn-delivery"
+    })(host.api);
+    const ctx = host.makeContext("pi-warn-sess", process.cwd());
+    await host.emit("session_start", { type: "session_start", reason: "startup" }, ctx);
+
+    // 1. tool_call receives warn -> returns undefined (non-blocking) and stages advisory for matching toolCallId
+    const callRes = await host.emit(
+      "tool_call",
+      {
+        type: "tool_call",
+        toolCallId: "tc-warn-1",
+        toolName: "bash",
+        input: { command: "cat legacy.log" }
+      },
+      ctx
+    );
+    expect(callRes).toBeUndefined();
+
+    // 2. Matching tool_result (even with no transform or rescue) delivers the advisory inline and clears structuredContent
+    const tr1 = await host.emit<{ content?: Array<{ type: string; text?: string }>; structuredContent?: unknown }>(
+      "tool_result",
+      {
+        type: "tool_result",
+        toolCallId: "tc-warn-1",
+        toolName: "bash",
+        input: { command: "cat legacy.log" },
+        content: [{ type: "text", text: "ok output" }],
+        structuredContent: { raw: true },
+        isError: false
+      },
+      ctx
+    );
+    expect(tr1).toBeDefined();
+    expect("structuredContent" in tr1!).toBe(true);
+    expect(tr1!.structuredContent).toBeUndefined();
+    const tr1Text = (tr1!.content ?? []).map((b) => b.text ?? "").join("\n");
+    expect(tr1Text).toContain("ok output");
+    expect(tr1Text).toContain("[RSION Advisory] Avoid reading raw legacy.log directly");
+    expect(tr1Text).toContain("Use tail -n 20 legacy.log instead");
+
+    // 3. Subsequent clean tool_call / tool_result does not replay the consumed advisory
+    await host.emit(
+      "tool_call",
+      {
+        type: "tool_call",
+        toolCallId: "tc-clean-2",
+        toolName: "bash",
+        input: { command: "echo hi" }
+      },
+      ctx
+    );
+    const tr2 = await host.emit(
+      "tool_result",
+      {
+        type: "tool_result",
+        toolCallId: "tc-clean-2",
+        toolName: "bash",
+        input: { command: "echo hi" },
+        content: [{ type: "text", text: "hi" }],
+        isError: false
+      },
+      ctx
+    );
+    expect(tr2).toBeUndefined();
+  });
 });

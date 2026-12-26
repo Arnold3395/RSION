@@ -4455,4 +4455,509 @@ describe("@rsion/reflector", () => {
     expect(store.getAsset(pathPb.assetId)?.failCount).toBe(1);
     expect(store.getAsset(l1Gene.assetId)?.failCount).toBe(1);
   });
+
+  it("skips Stage-2 Tier-2 distill_skill on tier1 episodes, skips warm covered cloud reflection at $0, avoids duplicate filters, avoids unrelated query.py negative-transfer, and directly promotes scripted_tool at 3 hits", async () => {
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "opt-b1.db"), { role: "worker", rsionHome: home }));
+    const cfg = makeMockConfig({
+      reflection: {
+        tier1: RsionConfigSchema.parse({}).reflection.tier1,
+        tier2: RsionConfigSchema.parse({}).reflection.tier2,
+        frictionThresholdTier1: 20,
+        frictionThresholdTier2: 55
+      }
+    });
+    const router = makeRouterFromConfig(cfg, store);
+    const projectId = "git:github.com/org/opt-b1";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+
+    // 1. Direct promotion from active -> scripted_tool at hitCount === 3 (0 fails, valid scriptedToolSpec)
+    const activeScripted = DualLayerAssetSchema.parse({
+      assetId: "skill-direct-scripted",
+      projectId,
+      assetType: "procedural_skill",
+      slug: "direct-script-check",
+      nicheBucket: "skill:direct",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "procedural_skill",
+        name: "Direct Scripted Check",
+        slug: "direct-script-check",
+        description: "Verify build via node",
+        whenToUse: ["Verify build"],
+        steps: [
+          { stepId: "step_1", order: 1, title: "Check", instruction: "Run node -v", matchHints: ["node"], required: true },
+          { stepId: "step_2", order: 2, title: "Done", instruction: "Confirm exit 0", matchHints: ["node"], required: true }
+        ],
+        verificationChecklist: ["exit 0"],
+        scriptedToolSpec: {
+          toolName: "rsion_tool_direct_node_check",
+          description: "Run node -v",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          runnerType: "argv_command",
+          argvTemplate: ["node", "-v"],
+          timeoutMs: 5000
+        }
+      },
+      confidence: 0.9,
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertProject({ projectId, resolverType: "git_repo" });
+    store.upsertAsset(activeScripted, { changeReason: "seed_direct" });
+    recordOutcomeAndTransition(store, activeScripted.assetId, { succeeded: true, tokensSaved: 200 });
+    recordOutcomeAndTransition(store, activeScripted.assetId, { succeeded: true, tokensSaved: 200 });
+    expect(store.getAsset(activeScripted.assetId)?.status).toBe("proven"); // fastTrack @ 2 hits
+    // Also test direct active -> scripted_tool when hitting 3 from active directly:
+    const activeScripted2 = DualLayerAssetSchema.parse({
+      ...activeScripted,
+      assetId: "skill-direct-scripted-2",
+      slug: "direct-script-check-2",
+      nicheBucket: "skill:direct2",
+      hitCount: 2,
+      successCount: 2,
+      failCount: 0,
+      status: "active"
+    });
+    store.upsertAsset(activeScripted2, { changeReason: "seed_direct_2" });
+    const directRes = recordOutcomeAndTransition(store, activeScripted2.assetId, {
+      succeeded: true,
+      tokensSaved: 200
+    });
+    expect(directRes?.nextStatus).toBe("scripted_tool");
+
+    // 2. Stage-1 reflect_plan marks <need_skill>false</need_skill> on tier1 episodes (5+ actions pass -> score 30 < 55) and instructs Rule 4 'none'
+    const { episode: epTier1 } = store.ensureImplicitSession({
+      sessionId: "sess-tier1-no-skill",
+      projectId,
+      hostId: "pi",
+      policyKey: pk
+    });
+    store.appendEvents(epTier1.episodeId, projectId, [
+      ...Array.from({ length: 5 }, (_, i) => ({
+        type: "AgentAction" as const,
+        sessionId: epTier1.sessionId,
+        turnId: `t-${i}`,
+        actionId: `a-t1-${i}`,
+        timestamp: now + 10 + i,
+        actionCategory: "shell" as const,
+        hostToolName: "bash",
+        canonicalAction: "shell.exec:vitest",
+        paramsRedacted: { command: "npx vitest run test/billing.test.ts" }
+      })),
+      {
+        type: "EnvironmentObservation",
+        sessionId: epTier1.sessionId,
+        turnId: "t-4",
+        actionId: "a-t1-4",
+        timestamp: now + 20,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "1 passed (1)",
+        rawTokenCount: 25
+      }
+    ]);
+    const runner = new ConsolidationRunner({ store, router, config: cfg, syncMirror: false });
+    const tier1Res = await runner.consolidateEpisode(epTier1.episodeId);
+    expect(tier1Res.reflectionState).toBe("completed");
+    const tier1Ledger = store.db
+      .prepare("SELECT operation FROM cost_ledger WHERE episode_id = ?")
+      .all(epTier1.episodeId) as Array<{ operation: string }>;
+    expect(tier1Ledger.map((r) => r.operation)).toContain("reflect_plan");
+    expect(tier1Ledger.map((r) => r.operation)).not.toContain("distill_skill");
+    const tier1PlanInv = router.getMockProvider().invocations.find((i) => i.operation === "reflect_plan");
+    expect(tier1PlanInv?.userPrompt).toContain("<need_skill>false</need_skill>");
+    expect(tier1PlanInv?.systemPrompt).toContain("when <need_skill>false</need_skill>");
+    expect(tier1PlanInv?.systemPrompt).toContain("ALWAYS set skillAction='none'");
+
+    // 3. Episode with L2 ObservationTransform saving >= 100 tokens skips duplicate filter synthesis
+    const existingFilter = DualLayerAssetSchema.parse({
+      assetId: "plugin-existing-filter",
+      projectId,
+      assetType: "runtime_plugin",
+      slug: "existing-info-filter",
+      nicheBucket: "filter:shell",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "runtime_plugin",
+        pluginKind: "observation_filter",
+        title: "Strip INFO noise",
+        description: "Filter repetitive INFO chunks while keeping errors.",
+        targetActionCategories: ["shell"],
+        matchRule: { contentSignatureRegex: "\\[INFO\\]" },
+        filterPipeline: [{ op: "drop_lines_matching", pattern: "^\\[INFO\\]" }]
+      },
+      confidence: 0.9,
+      createdAt: now,
+      updatedAt: now
+    });
+    store.upsertAsset(existingFilter, { changeReason: "seed_filter" });
+    const { episode: epFilterCovered } = store.ensureImplicitSession({
+      sessionId: "sess-filter-covered",
+      projectId,
+      hostId: "pi",
+      policyKey: pk
+    });
+    store.recordIntervention({
+      interventionId: "int_existing_filter_applied",
+      episodeId: epFilterCovered.episodeId,
+      sessionId: epFilterCovered.sessionId,
+      projectId,
+      hostId: "pi",
+      assetId: existingFilter.assetId,
+      assetVersion: 1,
+      layer: "L2",
+      directiveKind: "ObservationTransform",
+      injectedTokens: 80,
+      tokensSaved: 420,
+      ts: now + 25
+    });
+    store.appendEvents(epFilterCovered.episodeId, projectId, [
+      {
+        type: "AgentAction",
+        sessionId: epFilterCovered.sessionId,
+        turnId: "t1",
+        actionId: "af1",
+        timestamp: now + 30,
+        actionCategory: "shell",
+        hostToolName: "bash",
+        canonicalAction: "shell.exec:npm",
+        paramsRedacted: { command: "npm run ops:diagnose" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epFilterCovered.sessionId,
+        turnId: "t1",
+        actionId: "af1",
+        timestamp: now + 31,
+        status: "error",
+        exitCode: 1,
+        errorSignature: "shell:err_diag_dup",
+        outputSnippetRedacted: Array.from({ length: 25 }, (_, i) => `[INFO] chunk ${i}`).join("\n") + "\nERROR failed",
+        rawTokenCount: 2500
+      },
+      {
+        type: "AgentAction",
+        sessionId: epFilterCovered.sessionId,
+        turnId: "t2",
+        actionId: "af2",
+        timestamp: now + 32,
+        actionCategory: "shell",
+        hostToolName: "bash",
+        canonicalAction: "shell.exec:npm",
+        paramsRedacted: { command: "npm test" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epFilterCovered.sessionId,
+        turnId: "t2",
+        actionId: "af2",
+        timestamp: now + 33,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "1 passed",
+        rawTokenCount: 20
+      }
+    ]);
+    const pluginsBefore = store.listAssets({ projectId, assetType: "runtime_plugin" }).length;
+    await runner.consolidateEpisode(epFilterCovered.episodeId);
+    const pluginsAfter = store.listAssets({ projectId, assetType: "runtime_plugin" }).length;
+    expect(pluginsAfter).toBe(pluginsBefore);
+
+    // 4. Warm steady-state covered passing episode skips cloud reflection at $0 while crediting RoVeRSI hit
+    const pbCovered = store.listAssets({ projectId, assetType: "playbook_delta" })[0]!;
+    const hitsBefore = pbCovered.hitCount;
+    const { episode: epWarmSkip } = store.ensureImplicitSession({
+      sessionId: "sess-warm-covered-skip",
+      projectId,
+      hostId: "pi",
+      policyKey: pk
+    });
+    store.recordIntervention({
+      interventionId: "int_l0_warm_covered",
+      episodeId: epWarmSkip.episodeId,
+      sessionId: epWarmSkip.sessionId,
+      projectId,
+      hostId: "pi",
+      assetId: pbCovered.assetId,
+      assetVersion: pbCovered.version,
+      layer: "L0",
+      directiveKind: "WarmStartPacket",
+      injectedTokens: 20,
+      tokensSaved: 0,
+      ts: now + 40
+    });
+    store.appendEvents(epWarmSkip.episodeId, projectId, [
+      {
+        type: "UserIntentOrSteering",
+        sessionId: epWarmSkip.sessionId,
+        turnId: "t1",
+        timestamp: now + 40,
+        textRedacted: "Update src/billing/calc.ts edge case"
+      },
+      ...Array.from({ length: 5 }, (_, i) => ({
+        type: "AgentAction" as const,
+        sessionId: epWarmSkip.sessionId,
+        turnId: `tw-${i}`,
+        actionId: `aw-${i}`,
+        timestamp: now + 41 + i,
+        actionCategory: "shell" as const,
+        hostToolName: "bash",
+        canonicalAction: "shell.exec:vitest",
+        paramsRedacted: { command: "npx vitest run test/billing.test.ts" }
+      })),
+      {
+        type: "EnvironmentObservation",
+        sessionId: epWarmSkip.sessionId,
+        turnId: "tw-4",
+        actionId: "aw-4",
+        timestamp: now + 50,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "2 passed (2)",
+        rawTokenCount: 25
+      }
+    ]);
+    const warmSkipRes = await runner.consolidateEpisode(epWarmSkip.episodeId);
+    expect(warmSkipRes.reflectionState).toBe("skipped_low_friction");
+    expect(warmSkipRes.totalCostUsd).toBe(0);
+    expect(store.getAsset(pbCovered.assetId)?.hitCount).toBe(hitsBefore + 1);
+    const warmLedger = store.db
+      .prepare("SELECT * FROM cost_ledger WHERE episode_id = ?")
+      .all(epWarmSkip.episodeId);
+    expect(warmLedger).toHaveLength(0);
+
+    // 5. Unrelated L0 query.py playbook is NOT blamed by isBaselineRegression when prompt only says generic "query"
+    const regProj = "git:github.com/org/django-reg";
+    const regPk: PolicyKey = { projectId: regProj, authContext: "local_dev", sensitivityTier: "internal" };
+    store.upsertProject({ projectId: regProj, resolverType: "git_repo" });
+    for (let k = 0; k < 3; k++) {
+      store.updateProjectBaseline({
+        projectId: regProj,
+        nicheBucket: "code_cli:general",
+        toolCalls: 4,
+        rawTokens: 800,
+        failed: false
+      });
+    }
+    const queryPyPb = DualLayerAssetSchema.parse({
+      assetId: "pb-l0-query-py",
+      projectId: regProj,
+      assetType: "playbook_delta",
+      slug: "django-query-py-invariant",
+      nicheBucket: "arch:query_py",
+      status: "active",
+      version: 1,
+      policyKey: regPk,
+      portableCore: {
+        kind: "playbook_delta",
+        entryKind: "empirical_invariant",
+        section: "architecture",
+        statement: "django/db/models/query.py owns QuerySet.bulk_create; verify with tests/bulk_create/tests.py",
+        rationale: "Verified",
+        priority: 75,
+        tokenEstimate: 18,
+        verifiedEvidenceRef: { episodeId: "ep-reg-seed", verifierId: "cli_code_git", outcome: "verified_pass" }
+      },
+      confidence: 0.9,
+      createdAt: now,
+      updatedAt: now
+    });
+    const widgetsPyPb = DualLayerAssetSchema.parse({
+      ...queryPyPb,
+      assetId: "pb-l0-widgets-py",
+      slug: "django-widgets-py-invariant",
+      nicheBucket: "arch:widgets_py",
+      portableCore: {
+        ...queryPyPb.portableCore,
+        kind: "playbook_delta",
+        statement: "django/forms/widgets.py owns FileInput; verify with tests/forms_tests/widget_tests/test_fileinput.py"
+      }
+    });
+    store.upsertAsset(queryPyPb, { changeReason: "seed" });
+    store.upsertAsset(widgetsPyPb, { changeReason: "seed" });
+    const { episode: epReg } = store.ensureImplicitSession({
+      sessionId: "sess-reg-bloat",
+      projectId: regProj,
+      hostId: "pi",
+      policyKey: regPk
+    });
+    store.recordIntervention({
+      interventionId: "int_reg_query",
+      episodeId: epReg.episodeId,
+      sessionId: epReg.sessionId,
+      projectId: regProj,
+      hostId: "pi",
+      assetId: queryPyPb.assetId,
+      assetVersion: 1,
+      layer: "L0",
+      directiveKind: "WarmStartPacket",
+      injectedTokens: 20,
+      tokensSaved: 0,
+      ts: now + 60
+    });
+    store.recordIntervention({
+      interventionId: "int_reg_widgets",
+      episodeId: epReg.episodeId,
+      sessionId: epReg.sessionId,
+      projectId: regProj,
+      hostId: "pi",
+      assetId: widgetsPyPb.assetId,
+      assetVersion: 1,
+      layer: "L0",
+      directiveKind: "WarmStartPacket",
+      injectedTokens: 20,
+      tokensSaved: 0,
+      ts: now + 61
+    });
+    store.appendEvents(epReg.episodeId, regProj, [
+      {
+        type: "UserIntentOrSteering",
+        sessionId: epReg.sessionId,
+        turnId: "t1",
+        timestamp: now + 60,
+        textRedacted: "Fix FileInput widgets.py query parameter bug"
+      },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        type: "AgentAction" as const,
+        sessionId: epReg.sessionId,
+        turnId: `tr-${i}`,
+        actionId: `ar-${i}`,
+        timestamp: now + 62 + i,
+        actionCategory: "shell" as const,
+        hostToolName: "bash",
+        canonicalAction: "shell.exec:python",
+        paramsRedacted: { command: "python tests/runtests.py forms_tests.widget_tests.test_fileinput" }
+      })),
+      {
+        type: "EnvironmentObservation",
+        sessionId: epReg.sessionId,
+        turnId: "tr-9",
+        actionId: "ar-9",
+        timestamp: now + 80,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "OK",
+        rawTokenCount: 2500
+      }
+    ]);
+    await runner.consolidateEpisode(epReg.episodeId);
+    expect(store.getAsset(queryPyPb.assetId)?.negativeTransferCount).toBe(0);
+    expect(store.getAsset(queryPyPb.assetId)?.failCount).toBe(0);
+    expect(store.getAsset(widgetsPyPb.assetId)?.negativeTransferCount).toBe(1);
+    expect(store.getAsset(widgetsPyPb.assetId)?.failCount).toBe(0);
+
+    // 6. SWE-Bench-CL continual learning protection: when only L0 commands playbook overlaps
+    //    and a clean episode edits a NEW uncovered source file (`skipping.py`), reflect_plan still runs (not warm-skipped)
+    const sweProj = "git:github.com/org/pytest-cl-uncovered";
+    const swePk: PolicyKey = { projectId: sweProj, authContext: "local_dev", sensitivityTier: "internal" };
+    store.upsertProject({ projectId: sweProj, resolverType: "git_repo" });
+    const cmdPb = DualLayerAssetSchema.parse({
+      assetId: "pb-swe-cmd-only",
+      projectId: sweProj,
+      assetType: "playbook_delta",
+      slug: "pytest-docker-cmd",
+      nicheBucket: "cmd:pytest",
+      status: "active",
+      version: 1,
+      policyKey: swePk,
+      portableCore: {
+        kind: "playbook_delta",
+        entryKind: "empirical_invariant",
+        section: "commands",
+        statement: "Run pytest via docker exec testbed pytest",
+        rationale: "Verified",
+        priority: 75,
+        tokenEstimate: 12,
+        verifiedEvidenceRef: { episodeId: "ep-swe-seed", verifierId: "cli_code_git", outcome: "verified_pass" }
+      },
+      confidence: 0.9,
+      createdAt: now,
+      updatedAt: now
+    });
+    const sweSkill = DualLayerAssetSchema.parse({
+      ...activeScripted,
+      assetId: "skill-swe-active",
+      projectId: sweProj,
+      policyKey: swePk,
+      slug: "pytest-tdd-loop",
+      nicheBucket: "skill:pytest-tdd"
+    });
+    store.upsertAsset(cmdPb, { changeReason: "seed_cmd" });
+    store.upsertAsset(sweSkill, { changeReason: "seed_skill" });
+    const { episode: epSweUncovered } = store.ensureImplicitSession({
+      sessionId: "sess-swe-uncovered",
+      projectId: sweProj,
+      hostId: "pi",
+      policyKey: swePk
+    });
+    store.recordIntervention({
+      interventionId: "int_swe_cmd_l0",
+      episodeId: epSweUncovered.episodeId,
+      sessionId: epSweUncovered.sessionId,
+      projectId: sweProj,
+      hostId: "pi",
+      assetId: cmdPb.assetId,
+      assetVersion: 1,
+      layer: "L0",
+      directiveKind: "WarmStartPacket",
+      injectedTokens: 12,
+      tokensSaved: 0,
+      ts: now + 90
+    });
+    store.appendEvents(epSweUncovered.episodeId, sweProj, [
+      {
+        type: "UserIntentOrSteering",
+        sessionId: epSweUncovered.sessionId,
+        turnId: "t0",
+        timestamp: now + 90,
+        textRedacted: "Fix pytest skipif evaluation via docker"
+      },
+      {
+        type: "AgentAction",
+        sessionId: epSweUncovered.sessionId,
+        turnId: "ts-0",
+        actionId: "as-0",
+        timestamp: now + 91,
+        actionCategory: "file_write",
+        hostToolName: "edit",
+        canonicalAction: "file.edit",
+        paramsRedacted: { path: "src/_pytest/skipping.py" }
+      },
+      ...Array.from({ length: 4 }, (_, i) => ({
+        type: "AgentAction" as const,
+        sessionId: epSweUncovered.sessionId,
+        turnId: `ts-${i + 1}`,
+        actionId: `as-${i + 1}`,
+        timestamp: now + 92 + i,
+        actionCategory: "shell" as const,
+        hostToolName: "bash",
+        canonicalAction: "shell.exec:pytest",
+        paramsRedacted: { command: "docker exec testbed pytest testing/test_skipping.py" }
+      })),
+      {
+        type: "EnvironmentObservation",
+        sessionId: epSweUncovered.sessionId,
+        turnId: "ts-4",
+        actionId: "as-4",
+        timestamp: now + 97,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "5 passed in 0.12s",
+        rawTokenCount: 20
+      }
+    ]);
+    const sweUncoveredRes = await runner.consolidateEpisode(epSweUncovered.episodeId);
+    expect(sweUncoveredRes.reflectionState).toBe("completed");
+    const sweLedger = store.db
+      .prepare("SELECT operation FROM cost_ledger WHERE episode_id = ?")
+      .all(epSweUncovered.episodeId) as Array<{ operation: string }>;
+    expect(sweLedger.map((r) => r.operation)).toContain("reflect_plan");
+    expect(sweLedger.map((r) => r.operation)).not.toContain("distill_skill");
+  });
 });

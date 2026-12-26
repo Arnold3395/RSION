@@ -53,6 +53,19 @@ export interface PackedL0Result {
   readonly estimatedTokens: number;
 }
 
+const SPECIFIC_CODE_FILE_RE = /[a-z0-9_.-]+\.(?:py|tsx?|jsx?|mjs|cjs|rs|go)\b/i;
+
+function isNarrowFileSpecificArchitecture(asset: DualLayerAsset): boolean {
+  const core = asset.portableCore;
+  return (
+    !asset.pinned &&
+    core.kind === "playbook_delta" &&
+    core.entryKind === "empirical_invariant" &&
+    core.section === "architecture" &&
+    SPECIFIC_CODE_FILE_RE.test(core.statement)
+  );
+}
+
 /**
  * Packs session-locked L0 WarmStartPacket with compact prefix-cache discipline:
  * - Compact L0 soft cap: `Math.min(capability.tokenBudget.l0MaxTokens, 220)` unless `pinned` assets push higher up to `l0MaxTokens`.
@@ -106,6 +119,9 @@ export function packL0WarmStart(
 
   const sortPlaybook = (a: DualLayerAsset, b: DualLayerAsset): number => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const nA = isNarrowFileSpecificArchitecture(a) ? 1 : 0;
+    const nB = isNarrowFileSpecificArchitecture(b) ? 1 : 0;
+    if (nA !== nB) return nA - nB;
     const pA = a.portableCore.kind === "playbook_delta" ? a.portableCore.priority : 50;
     const pB = b.portableCore.kind === "playbook_delta" ? b.portableCore.priority : 50;
     if (pA !== pB) return pB - pA;
@@ -131,7 +147,8 @@ export function packL0WarmStart(
     items: readonly DualLayerAsset[],
     unpinnedCapTokens: number,
     pinnedCapTokens: number,
-    renderLine: (asset: DualLayerAsset) => string
+    renderLine: (asset: DualLayerAsset) => string,
+    maxNarrowArchItems = Number.POSITIVE_INFINITY
   ): void => {
     if (items.length === 0 || pinnedCapTokens < 16) return;
     const headerTokens = estimateTokens(`${header}\n`);
@@ -141,8 +158,12 @@ export function packL0WarmStart(
 
     const lines: string[] = [];
     let sectionTokens = headerTokens;
+    let narrowArchPacked = 0;
 
     for (const asset of items) {
+      if (isNarrowFileSpecificArchitecture(asset) && narrowArchPacked >= maxNarrowArchItems) {
+        continue;
+      }
       const line = renderLine(asset);
       const lineTokens = estimateTokens(`${line}\n`);
       const sectionCap = asset.pinned ? pinnedCapTokens : unpinnedCapTokens;
@@ -152,6 +173,9 @@ export function packL0WarmStart(
       lines.push(line);
       selectedIds.push(asset.assetId);
       sectionTokens += lineTokens;
+      if (isNarrowFileSpecificArchitecture(asset)) {
+        narrowArchPacked++;
+      }
     }
 
     if (lines.length > 0) {
@@ -165,10 +189,17 @@ export function packL0WarmStart(
     return `- ${adaptTextWithHostOverlay(stmt, a.hostOverlays[hostId])}`;
   });
 
-  packSection("[Project Invariants]", invariants, unpinnedInvCap, pinnedInvCap, (a) => {
-    const stmt = a.portableCore.kind === "playbook_delta" ? a.portableCore.statement : a.slug;
-    return `- ${adaptTextWithHostOverlay(stmt, a.hostOverlays[hostId])}`;
-  });
+  packSection(
+    "[Project Invariants]",
+    invariants,
+    unpinnedInvCap,
+    pinnedInvCap,
+    (a) => {
+      const stmt = a.portableCore.kind === "playbook_delta" ? a.portableCore.statement : a.slug;
+      return `- ${adaptTextWithHostOverlay(stmt, a.hostOverlays[hostId])}`;
+    },
+    2
+  );
 
   const remainingPinnedCap = Math.max(0, hardMaxTokens - usedTokens);
   packSection(

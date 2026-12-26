@@ -50,6 +50,7 @@ export {
   compareDriftAnchors,
   hasAnchorDrift,
   isManifestDriftSensitiveAsset,
+  isRuntimeShellEnvironmentRule,
   normalizeAnchorKey,
   type DriftAnchorCategory,
   type DriftAnchorContext,

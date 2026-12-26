@@ -801,5 +801,59 @@ describe("@rsion/scope — Drift Anchor Calculator & Comparator", () => {
     expect(isManifestDriftSensitiveAsset(provenCmd)).toBe(true);
     expect(isManifestDriftSensitiveAsset(advisoryProvenGene)).toBe(false);
     expect(isManifestDriftSensitiveAsset(blockingGene)).toBe(true);
+
+    // Shell / container execution rules survive ordinary project manifest changes, while project seal/npm commands remain drift-sensitive
+    const msysEnvCmd = {
+      status: "proven" as const,
+      portableCore: {
+        kind: "playbook_delta" as const,
+        entryKind: "empirical_invariant" as const,
+        section: "commands" as const,
+        statement:
+          "On MSYS/Git Bash, prefix docker exec pytest commands with MSYS_NO_PATHCONV=1; without it, /opt/miniconda3 paths are rewritten.",
+        rationale: "Container environment rule",
+        priority: 85,
+        tokenEstimate: 22,
+        verifiedEvidenceRef: { episodeId: "ep1", verifierId: "cli_code_git" as const, outcome: "verified_pass" as const }
+      }
+    };
+    const djangoRootGene = {
+      status: "active" as const,
+      portableCore: {
+        kind: "strategy_gene" as const,
+        title: "Do not assume /testbed/django is the repository root",
+        summary: "Establish active cwd",
+        triggerCategories: ["shell" as const],
+        commandOrActionPatterns: ["^cd /testbed/django"],
+        errorSignatures: [],
+        triggerKeywords: [],
+        deadEnds: [],
+        scopePathPatterns: [],
+        failureHistory: [],
+        actionPolicy: {
+          mode: "block_recommended" as const,
+          rule: "Avoid hardcoding /testbed/django as the checkout path; establish working directory first",
+          verifiedFix: "Inspect current working directory"
+        },
+        verificationContract: { verifierIds: ["cli_code_git" as const], expectedSignal: "exit 0" }
+      }
+    };
+    const sealCmd = {
+      status: "proven" as const,
+      portableCore: {
+        kind: "playbook_delta" as const,
+        entryKind: "empirical_invariant" as const,
+        section: "commands" as const,
+        statement: "Run node tools/seal-v1.mjs then npm run verify to lock package.json",
+        rationale: "Manifest command",
+        priority: 80,
+        tokenEstimate: 16,
+        verifiedEvidenceRef: { episodeId: "ep1", verifierId: "cli_code_git" as const, outcome: "verified_pass" as const }
+      }
+    };
+
+    expect(isManifestDriftSensitiveAsset(msysEnvCmd)).toBe(false);
+    expect(isManifestDriftSensitiveAsset(djangoRootGene)).toBe(false);
+    expect(isManifestDriftSensitiveAsset(sealCmd)).toBe(true);
   });
 });

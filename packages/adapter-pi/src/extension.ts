@@ -123,6 +123,7 @@ export function createRsionPiExtension(
     // Frozen tool registrations — tools are registered ONLY during `session_start`, NEVER mid-session!
     const registeredToolNames = new Set<string>();
     let toolsFrozenForSession = false;
+    const pendingWarnAdvisories = new Map<string, string>();
 
     const getSessionId = (ctx: PiExtensionContext): string => {
       const fromMgr = ctx.sessionManager?.getSessionId?.();
@@ -363,6 +364,12 @@ export function createRsionPiExtension(
       }
 
       if (res.decision === "warn" && res.guard) {
+        const advisoryLine = `[RSION Advisory] ${res.guard.message}${res.guard.suggestedFix ? ` | Fix: ${res.guard.suggestedFix}` : ""}`;
+        if (pendingWarnAdvisories.size >= 32) {
+          const oldest = pendingWarnAdvisories.keys().next().value;
+          if (oldest !== undefined) pendingWarnAdvisories.delete(oldest);
+        }
+        pendingWarnAdvisories.set(event.toolCallId, advisoryLine);
         ctx.ui?.notify(`[RSION Advisory] ${res.guard.message}`, "warning");
       }
 
@@ -409,7 +416,12 @@ export function createRsionPiExtension(
         hostId: "pi"
       });
 
-      if (!res.transform && !res.rescue) {
+      const pendingAdvisory = pendingWarnAdvisories.get(event.toolCallId);
+      if (pendingAdvisory !== undefined) {
+        pendingWarnAdvisories.delete(event.toolCallId);
+      }
+
+      if (!res.transform && !res.rescue && !pendingAdvisory) {
         return undefined;
       }
 
@@ -424,6 +436,10 @@ export function createRsionPiExtension(
         nextContent.push({ type: "text", text: res.transform.transformedOutput });
       } else {
         nextContent.push(...event.content);
+      }
+
+      if (pendingAdvisory) {
+        nextContent.push({ type: "text", text: pendingAdvisory });
       }
 
       if (res.rescue) {
