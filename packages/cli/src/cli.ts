@@ -13,7 +13,7 @@ Core Commands:
        [--tier2-provider openai|anthropic|gemini|mock] [--tier2-model <m>]
        [--daily-cap <usd>] [--monthly-cap <usd>] [--json]
   daemon <start|stop|status|restart> [--foreground] [--port <p>] [--otlp-port <p>] [--json]
-  attach [pi|claude|codex|all] [--scope user|project] [--transport auto|curl|node] [--json]
+  attach [pi|claude|codex|all] [--scope user|project] [--transport auto|native|curl|node] [--json]
   detach [pi|claude|codex|all] [--scope user|project] [--json]
   hook <claude|codex> <event>
   proxy [--port 19420] [--project <id>] [--json]

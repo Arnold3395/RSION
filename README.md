@@ -10,7 +10,7 @@
 [![Node.js >=22.5](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933.svg)](https://nodejs.org/)
 [![TypeScript 5.9](https://img.shields.io/badge/TypeScript-5.9-3178C6.svg)](https://www.typescriptlang.org/)
 [![SQLite Built-in](https://img.shields.io/badge/Storage-node%3Asqlite%20WAL%20%2B%20FTS5-003B57.svg)](https://nodejs.org/api/sqlite.html)
-[![Offline Suite](https://img.shields.io/badge/Acceptance%20Suite-197%20TS%20%2B%204%20Py%20Passed-brightgreen.svg)](#verification--benchmarks)
+[![Offline Suite](https://img.shields.io/badge/Acceptance%20Suite-206%20TS%20%2B%204%20Py%20Passed-brightgreen.svg)](#verification--benchmarks)
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -38,7 +38,7 @@ Grounded in the empirical findings mapped in [`lobehub/awesome-rsi`](https://git
 - **No unverified reflection**: Empirical invariants require external machine/domain verification (4 pluggable domain verifiers: CLI/Code/Git, MCP/API/SQL, Browser/GUI AnchorGUI, User Steering + Rubric) — never trusting an agent's self-reported *"Done!"*.
 - **No blind skill erosion**: Skills evolve via coverage-guided surgical patches (`PinPatch`) checked against predecessors (`Onus` / `RoVeRSI`) rather than destructive feedback-free rewrites.
 - **No steady-state regression**: Proven assets freeze in steady state and unfreeze selectively when drift anchors (manifests, lockfiles, schemas, models) change, while OS/container runtime safeguards (`MSYS_NO_PATHCONV`, `/testbed`) stay exempt from manifest drift across commits.
-- **Zero-rollout cloud economics**: Unified Two-Stage reflection (`reflect_plan` + gated Tier-2 `distill_skill`/`pin_patch`) runs asynchronously on pure Cloud LLM APIs (BYOK — zero local models/Ollama required), skips clean covered warm runs at `$0.00` (while preserving continual learning on uncovered source edits), promotes zero-failure skills directly to `ScriptedTool`s at 3 hits, and enforces daily/monthly USD circuit breakers.
+- **Zero-rollout cloud economics & low-overhead evolution**: Unified Two-Stage reflection (`reflect_plan` + gated Tier-2 `distill_skill`/`pin_patch`) runs asynchronously on pure Cloud LLM APIs (BYOK — zero local models/Ollama required), defers noisy low-signal failures until 2-Hit confirmation, skips clean covered warm runs at `$0.00` (while preserving continual learning on uncovered source edits), strips hex error hashes safely during `ScriptedTool` synthesis, promotes zero-failure skills directly at 3 hits, and enforces daily/monthly USD circuit breakers.
 
 ---
 
@@ -266,15 +266,15 @@ RSION treats evolutionary safety as a non-negotiable invariant:
 
 ## Verification & Benchmarks
 
-RSION ships with a deterministic offline acceptance suite (`AT-00` through `AT-18`) plus an opt-in live cloud smoke test (`AT-LIVE`):
+RSION ships with a deterministic offline acceptance suite (`AT-00` through `AT-19`) plus an opt-in live cloud smoke test (`AT-LIVE`):
 
 ```bash
 pnpm build                                # Topological build across all 18 TS packages
 pnpm typecheck                            # Full tsc -b --force check
 pnpm --filter @rsion/adapter-pi typecheck # Compile-time check against real Pi 1.11.0 types
-pnpm test                                 # Full offline unit + E2E (AT-00..AT-17) + benchmark (AT-18)
+pnpm test                                 # Full offline unit + E2E (AT-00..AT-17) + benchmarks (AT-18, AT-19)
 pnpm test:e2e                             # Cross-agent E2E acceptance suite only
-pnpm test:bench                           # 36-session longitudinal ROI & latency benchmark
+pnpm test:bench                           # Longitudinal ROI & Meta-RSI benchmark
 RSION_LIVE_TEST=1 pnpm test:live          # Opt-in live Cloud API smoke test (requires real API key)
 
 # Multi-environment A/B & SWE-Bench-CL evaluation harnesses
@@ -289,22 +289,26 @@ cd packages/sdk-py && python -m unittest discover -s tests -v
 
 ### Verified Baseline (Windows / Node.js `v24.22.3` / pnpm `11.21.0`)
 
-- **Test Suite**: **197 passed | 1 skipped** (only opt-in `AT-LIVE` in `tests/e2e-cross-agent/live-cloud.test.ts` when `RSION_LIVE_TEST !== "1"`) across **26 Vitest files** (`25 passed | 1 skipped`) + **4/4** Python `unittest` cases (`packages/sdk-py`).
-- **Daemon Server-Side Fast Path SLA** (real `rsiond` + concurrent `worker_threads` consolidation + `node:sqlite` WAL/FTS5): `P50 = 0.49–0.65ms`, `P95 = 2.25–3.50ms` *(target `<30ms`)*, `P99 = 4.14–18.59ms` *(target `<50ms`)*, `0` dropped writes, `0` surfaced errors.
-- **Empirical Windows Hook Subprocess Overhead** *(measured separately from daemon server SLA, 100% exit code `0`)*: Direct keep-alive HTTP `P95 3–4ms`, `curl.exe` `P95 51–62ms`, `node hook-fast.js` `P95 122–138ms`, PowerShell 5.1 Codex wrapper `P95 296–323ms`.
-- **`AT-18` Longitudinal ROI Benchmark *(Mock-Provider Simulation)***: Across 36 sessions over 2 projects and all 5 hosts (`claude-code`, `codex-cli`, `pi`, `llm-proxy`, `mcp-gateway`) running real `rsiond + worker_threads + SQLite` with deterministic `MockCloudProvider`: Repeat Pitfall `-100%`, Procedural Steps `-64.71%`, Cold-Start Corrections `-100%`, Frozen Skill First-Pass `100%`, Cross-Agent Transfer `100%`, Negative Mislead `0%`, Max Per-Asset Break-Even `1.8` reuses, Net Token ROI `14.36x`. *(Real cloud model extraction quality is validated independently via `RSION_LIVE_TEST=1 pnpm test:live`.)*
+- **Test Suite**: **206 passed | 1 skipped** (only opt-in `AT-LIVE` in `tests/e2e-cross-agent/live-cloud.test.ts` when `RSION_LIVE_TEST !== "1"`) across **27 Vitest files** (`26 passed | 1 skipped`) + **4/4** Python `unittest` cases (`packages/sdk-py`).
+- **Daemon Server-Side Fast Path SLA** (`AT-18`, 180 calls, `failOpen=0`, real `rsiond` + concurrent `worker_threads` consolidation + `node:sqlite` WAL/FTS5): `P50 = 0.558ms`, `P95 = 3.304ms` *(target `<30ms`)*, `P99 = 17.661ms` *(target `<50ms`, max `22.249ms`)*, `0` dropped writes, `0` surfaced errors.
+- **Empirical Windows Hook Subprocess Overhead** *(measured separately from daemon server SLA, 100% exit code `0`)*: Direct keep-alive HTTP `P50 = 0.813ms / P95 = 4.668ms`, `curl.exe` `P50 = 58.861ms / P95 = 61.663ms`, `rsion-hook.exe` native binary `P50 = 95.012ms / P95 = 101.819ms` (`101.757ms / 103.266ms` in `AT-19`), `node hook-fast.js` `P50 = 153.74ms / P95 = 158.986ms`, PowerShell 5.1 wrapper `P50 = 347.592ms / P95 = 349.416ms`.
+- **`AT-18` 36-Session Longitudinal ROI Benchmark *(Mock-Provider Simulation)***: Across 36 sessions (`6` learning + `30` cross-agent eval across 2 projects, 5 hosts: `claude-code`, `codex-cli`, `pi`, `llm-proxy`, `mcp-gateway`) running real `rsiond + worker_threads + SQLite` with deterministic `MockCloudProvider`: Repeat Pitfall `-100%`, Procedural Steps `-64.71%` (`5.67 -> 2` steps), Cold-Start Corrections `-100%`, Frozen Skill First-Pass `100%`, Cross-Agent Transfer `100%`, Negative Mislead `0%`, Break-Even `avg = 0.94 / max = 1.92` reuses, Net Token ROI **`6.78x`** (`saved = 142,764`, `injected = 9,064`, `mockReflection = 11,979`, `mockUsd = $0.002445`). *(Real cloud model extraction quality is validated independently via `RSION_LIVE_TEST=1 pnpm test:live`.)*
+- **`AT-19` 60-Episode Longitudinal Meta-RSI Benchmark *(Mock-Provider Simulation)***: Validates 2-Hit Tier-1 deferral, `ParameterGuard` blocks (`26`), `ObservationFilter` compression (`13` transforms, **`70,904`** tokens saved), `ScriptedTool` surfacing, Co-Change retrieval, automated Meta-RSI shadow replay sweeps, ROI crossover, and Windows `rsion-hook.exe` latency (`P50 = 101.757ms`, `P95 = 103.266ms`; `mockCostUsd = $0.0096`).
 
 ### Live Production A/B & Official `SWE-Bench-CL` Results
 
 - **Track 1 — Multi-Stack Production A/B (`@rsion/eval-ab`, 9 suites × 2 trials, `n=70` paired / `n=50` warm + 6 L2 ablation = 146 live runs)**:
-  - **Pass & Convention Compliance**: Pass Rate `100% -> 100%`; Implicit Convention Compliance **Full `85.71% -> 100%` (`+14.29pp`)**, **Warm `80% -> 100%` (`+20pp`)**; Cross-Agent Transfer (`Pi -> Claude Code`, `n=6`): **`33.33% -> 100%`**.
-  - **Efficiency & Safety**: Warm Tool Calls **`-12.04%`** (`7.64 -> 6.72`; Full `-11.61%`), Warm Uncached Input Tokens **`-4.48%`** (`18,848 -> 18,004`), Negative Transfer **`0/50` (`0%`)**, Host Contamination `0` diffs / `0` secret leaks.
-  - **Multi-Layer Telemetry & Cost Structure**: `l0Injections=70`, `l1Injections=48`, `l2GuardBlocks=2`, `l2Rescues=4`, `l2ObservationFilters=5` (`20,944` tokens trimmed), `scriptedToolPromotions=3`, `scriptedToolCalls=1`, and `$0` warm-skip on **`30/70`** runs (`reflect_plan` `40` calls / `$0.0583`).
-  - **Tradeoff / Caveat**: Total cloud reflection spend across 70 runs was `$0.3597` (primarily Tier-2 `distill_skill` `n=25 / $0.2712` + `pin_patch` `n=6 / $0.0302`), introducing short-horizon net effective cost overhead (`+47.65%` full / `+30.54%` warm) before longer-session amortization; warm trap hits tied (`0.14 -> 0.14`).
-- **Track 2 — Official Docker-Graded `SWE-Bench-CL` (`pytest-dev/pytest` + `django/django`, 39 official GitHub issues / 99 live Docker runs, `n=15` Held-Out)**:
-  - **`pytest-dev/pytest` (19 issues / 48 runs, `n=7` Held-Out)**: After long-query FTS5 noise stripping & symbol extraction plus L0 priority packing, Held-Out L1 recall rose from `0` to `14` at M12 (`6/7` issues; `20` at M6); Held-Out (`M0 -> M12`) Tool Calls **`-23.62%`** (`18.14 -> 13.86`), Effective Cost **`-18.25%`** (`$0.0364 -> $0.0298`), Wall Time **`-67.15%`** (`150.6s -> 49.5s`), Stream Pass Rate **`12/12` (`100%`)**, M6 Held-Out `7/7` (`100%`), Retention `3/3` (`forgettingRate = 0%`). *Caveat*: 1 independent held-out issue (`pytest-dev__pytest-10356`) failed at M12 (`6/7`, overall `94.7%` vs Control `100%`, stream cloud spend `$0.1380`).
-  - **`django/django` (20 issues / 51 runs, `n=8` Held-Out)**: Pass@1 `90% -> 90%`, Held-Out Cost `$0.0354 -> $0.0337`, Retention `3/3` (`forgettingRate = 0%`), cloud spend `$0.0218`.
-  - **Pooled Across Both Repos (`n=15` Held-Out)**: Tool Calls **`-6.06%`**, Effective Cost **`-11.22%`**, Wall Time **`-43.78%`** (`117.79s -> 66.22s`), Tool Use Efficiency `82.54% -> 83.68%`, Forgetting Rate **`0.0%` (`6/6`)**, Resolved Rate `93.33% -> 86.67%` (a 1-issue gap at small `n=15`; per-metric statistical p-values remain modest).
+  - **Pass & Convention Compliance**: Pass Rate `100% -> 100%`; Implicit Convention Compliance **Full `85.71% -> 100%` (`+14.29pp`)**, **Warm `80% -> 100%` (`+20pp`)**; Cross-Agent Transfer (`Pi -> Claude Code`, `n=6`): **`33.33% -> 100%`** (`+66.7pp`).
+  - **Efficiency & Cost Amortization (`v4 -> v5` Optimization Gain)**: Warm Uncached Input Tokens **`-14.78%`** (`21,567 -> 18,379`, vs pre-optimization `-4.48%`), Warm Tool Calls **`-4.64%`** (`7.32 -> 6.98`, `p = 0.2754`), Negative Transfer **`0/50` (`0%`)**, Clean Q&A `$0` Skip `2/2`, Host Contamination `0` diffs / `0` secret leaks. Total cloud spend dropped **`-67.57%`** (`$0.3597 -> $0.1166`), reducing net effective cost overhead from `+47.65%` full / `+30.54%` warm down to **`+9.93%` full / `+3.24%` warm** (with pure agent inference spend lower in RSION: Control `$0.8260` vs RSION `$0.7914`).
+  - **Multi-Layer Telemetry & Honest Caveats**: `l0Injections=83`, `l1Injections=33`, `l2GuardBlocks=4`, `l2Rescues=3`, `l2ObservationFilters=6` (`52,683` tokens trimmed), `scriptedToolPromotions=1` (`calls=0`). *Caveats*: Full wall time increased `+19.72%` (`22.01s -> 26.35s`, `p = 0.012`), Warm real failures were `0.20 -> 0.24` (`p = 0.617`), and warm trap hits tied (`0.14 -> 0.14`).
+- **Track 2 — Official Docker-Graded `SWE-Bench-CL` (`pytest-dev/pytest` v4 + `django/django` v2, 39 official GitHub issues / 99 live Docker runs, `n=15` Held-Out)**:
+  - **Pooled Across Both Repos (`n=15` Held-Out, 10k Bootstrap CI & Wilcoxon Signed-Rank)**:
+    - **Effective Cost per Issue (`M0 -> Final`)**: **`-25.29%`** (`$0.0427 -> $0.0319`, **Wilcoxon `p = 0.0356`**; `M0 -> M_mid` `-31.8%`, `p = 0.0409`; Dependent `n=12` `-29.4%`, `p = 0.0414`).
+    - **Tool Use Efficiency (`M0 -> Final`)**: **`+12.65%` relative / `+10.47pp`** (`82.77% -> 93.24%`, 95% CI `[+4.97, +15.91]`, **Wilcoxon `p = 0.0090`**; Full `n=39` TUE `84.58% -> 89.22%`).
+    - **Retention & Cloud Spend**: Forgetting Rate **`0.0%` (`6/6`)**, Total CL Cloud Spend **`$0.0948`**.
+    - *Other Metrics & Caveats*: Tool Calls `-8.65%` (`19.27 -> 17.60`, `p = 0.8251`), Wall Time `-13.52%` (`91.94s -> 79.51s`, `p = 0.6909`), Uncached Tokens `+9.06%` (`p = 0.2115`), Held-Out Resolved Rate `93.33% -> 86.67%` (a 1-issue gap from `pytest-dev__pytest-10356` at M12).
+  - **`pytest-dev/pytest` (`v4`, 19 issues / 48 runs, `n=7` Held-Out)**: Tool Use Efficiency `85.61% -> 91.51%` (Held-Out `83.0% -> 90.5% [M6] -> 94.1% [M12]`); Held-Out `M0 -> M12` Tools **`-22.2%`** (`21.86 -> 17.00`; M6 `-37.9%` `13.57`), Cost **`-23.3%`** (`$0.0480 -> $0.0368`; M6 `-42.5%` `$0.0276`); Stream `12/12` (`100%`), M6 `7/7` (`100%`), Retention `3/3` (`0%` forgetting), cloud spend dropped **`-64.2%`** vs v3 (`$0.1380 -> $0.0493`) with noisy web/anti-testing skills eliminated (`26 -> 14` assets). *Caveat*: Independent issue `pytest-dev__pytest-10356` failed at M12 (`6/7`; CL Score `0.8561 -> 0.8050`).
+  - **`django/django` (`v2`, 20 issues / 51 runs, `n=8` Held-Out)**: Held-Out Uncached Input Tokens **`-21.5%`** (`30,557 -> 23,978`; Full `n=20` `-24.3%`, **Wilcoxon `p = 0.021`**), Held-Out Cost **`-27.5%`** (`$0.0380 -> $0.0276`), Pass@1 `90% -> 90%` (`7/8 -> 7/8` Held-Out), Tool Use Efficiency `83.33% -> 86.76%` (Held-Out `83.1% -> 89.0%`), **`CL Score` flipped positive (`0.7500 -> 0.7808`, `+0.0308`)** vs v1 (`0.7268 -> 0.7023`), Retention `3/3` (`0%` forgetting), first learned proven runtime filter `django-test-output-progress-filter`, cloud spend `$0.0454`. *(A planned 3rd sequence, `pydata/xarray`, was deferred because 17 of 22 multi-GB Docker images were not pre-cached locally and pulls hit the `1200s` timeout.)*
 
 ---
 
@@ -330,8 +334,8 @@ All 19 packages (18 TypeScript packages + 1 zero-dependency Python SDK) follow a
 - [TECH_SPEC.md](./TECH_SPEC.md) — Implementation-ready engineering specification and acceptance matrix (`AT-00..AT-18`)
 - [Production A/B Master Report (HTML)](./docs/rsion-production-ab-master-report.html) — Combined multi-repo `SWE-Bench-CL` + multi-stack A/B dashboard
 - [Multi-Stack Production A/B Report (HTML)](./docs/rsion-evaluation-report.html) — 9-suite, 70-pair live A/B & L2 ablation report
-- [`pytest-dev/pytest` `SWE-Bench-CL` Report (HTML)](./docs/rsion-swebench-cl-pytest-v3-report.html) — 19-issue / 48-run Docker-graded continual learning report
-- [`django/django` `SWE-Bench-CL` Report (HTML)](./docs/rsion-swebench-cl-django-report.html) — 20-issue / 51-run Docker-graded continual learning report
+- [`pytest-dev/pytest` `SWE-Bench-CL` Report (HTML)](./docs/rsion-swebench-cl-pytest-v4-report.html) — 19-issue / 48-run Docker-graded continual learning report
+- [`django/django` `SWE-Bench-CL` Report (HTML)](./docs/rsion-swebench-cl-django-v2-report.html) — 20-issue / 51-run Docker-graded continual learning report
 - [README.zh-CN.md](./README.zh-CN.md) — 中文完整文档
 
 ## Acknowledgements & License

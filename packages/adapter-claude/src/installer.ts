@@ -5,12 +5,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_PORTS } from "@rsion/uhal";
-import { resolveRsionHome } from "@rsion/sdk-ts";
+import { resolveRsionHome, resolveNativeWindowsHookBinary, ensureNativeWindowsHookBinary } from "@rsion/sdk-ts";
 import { resolveEventTimeoutMs } from "./hook-fast.js";
 import { CLAUDE_HOOK_EVENTS, type ClaudeHookEventName } from "./translator.js";
 
-export type ClaudeHookTransport = "auto" | "curl" | "node";
-export type ResolvedClaudeTransport = "curl" | "node";
+export type ClaudeHookTransport = "auto" | "native" | "curl" | "node";
+export type ResolvedClaudeTransport = "native" | "curl" | "node";
 
 export interface ClaudeHookEntry {
   type: "command";
@@ -35,6 +35,8 @@ export interface ClaudeInstallOptions {
   transport?: ClaudeHookTransport;
   /** Daemon port (default 19421). */
   daemonPort?: number;
+  /** Override path to compiled native Windows hook executable (`rsion-hook.exe`). */
+  nativeHookBinPath?: string;
   /** Override path to `hook-fast.js` for `node` transport. */
   hookFastScriptPath?: string;
   /** Override auth token written into `.curl_auth` when using curl transport. */
@@ -76,7 +78,11 @@ function toForwardSlashes(p: string): string {
 }
 
 export function isRsionClaudeCommand(command: string): boolean {
-  return command.includes("hook-fast.js") || command.includes("/v1/hooks/claude/");
+  return (
+    command.includes("rsion-hook.exe") ||
+    command.includes("hook-fast.js") ||
+    command.includes("/v1/hooks/claude/")
+  );
 }
 
 export function isCurlAvailable(platform: NodeJS.Platform = process.platform): boolean {
@@ -91,9 +97,18 @@ export function isCurlAvailable(platform: NodeJS.Platform = process.platform): b
 
 export function resolveClaudeTransport(
   requested: ClaudeHookTransport = "auto",
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  nativeHookBinPath?: string
 ): ResolvedClaudeTransport {
-  if (requested === "curl" || requested === "node") return requested;
+  if (requested === "native" || requested === "curl" || requested === "node") return requested;
+  if (
+    platform === "win32" &&
+    (nativeHookBinPath || process.env["RSION_PREFER_NATIVE_HOOK"] === "1") &&
+    nativeHookBinPath &&
+    fs.existsSync(nativeHookBinPath)
+  ) {
+    return "native";
+  }
   return isCurlAvailable(platform) ? "curl" : "node";
 }
 
@@ -184,6 +199,7 @@ export function buildClaudeHookCommand(
     transport: ResolvedClaudeTransport;
     rsionHome: string;
     daemonPort?: number;
+    nativeHookBinPath?: string;
     hookFastScriptPath?: string;
     platform?: NodeJS.Platform;
     timeoutMs?: number;
@@ -192,6 +208,13 @@ export function buildClaudeHookCommand(
 ): string {
   const platform = options.platform ?? process.platform;
   const port = options.daemonPort ?? DEFAULT_PORTS.daemon;
+
+  if (options.transport === "native") {
+    const nativeBinFwd = toForwardSlashes(
+      path.resolve(options.nativeHookBinPath ?? path.join(options.rsionHome, "bin", "rsion-hook.exe"))
+    );
+    return `"${nativeBinFwd}" claude ${event}`;
+  }
 
   if (options.transport === "curl") {
     const curlBin = platform === "win32" ? "curl.exe" : "curl";
@@ -218,7 +241,13 @@ export function installClaudeHooks(options: ClaudeInstallOptions = {}): ClaudeIn
   const platform = options.platform ?? process.platform;
   const rsionHome = resolveRsionHome(options.rsionHome);
   const settingsPath = resolveClaudeSettingsPath(options);
-  const transport = resolveClaudeTransport(options.transport ?? "auto", platform);
+  let resolvedNativeBin =
+    options.nativeHookBinPath ??
+    resolveNativeWindowsHookBinary(rsionHome, platform);
+  if ((options.transport === "native" || process.env["RSION_PREFER_NATIVE_HOOK"] === "1") && platform === "win32" && !resolvedNativeBin) {
+    resolvedNativeBin = ensureNativeWindowsHookBinary(rsionHome, platform).exePath;
+  }
+  const transport = resolveClaudeTransport(options.transport ?? "auto", platform, resolvedNativeBin);
 
   let curlAuthPath: string | undefined;
   if (transport === "curl") {
@@ -249,6 +278,7 @@ export function installClaudeHooks(options: ClaudeInstallOptions = {}): ClaudeIn
       transport,
       rsionHome,
       daemonPort: options.daemonPort,
+      nativeHookBinPath: resolvedNativeBin,
       hookFastScriptPath: options.hookFastScriptPath,
       platform
     });
@@ -384,7 +414,11 @@ export function inspectClaudeHooks(
           if (h && typeof h.command === "string" && isRsionClaudeCommand(h.command)) {
             if (!events.includes(event)) events.push(event);
             if (!transport) {
-              transport = h.command.includes("hook-fast.js") ? "node" : "curl";
+              transport = h.command.includes("rsion-hook.exe")
+                ? "native"
+                : h.command.includes("hook-fast.js")
+                  ? "node"
+                  : "curl";
             }
           }
         }

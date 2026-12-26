@@ -539,6 +539,130 @@ function calibrateNormBm25(rawBm25: number | undefined, matchedTokenRatio: numbe
   return Math.min(0.99, matchedTokenRatio * 0.65);
 }
 
+const SEMANTIC_CONCEPT_GROUPS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ["auth", ["auth", "authentication", "authorization", "jwt", "token", "oauth", "hmac", "signature", "credential", "session", "secret"]],
+  ["sql", ["sql", "sqlite", "postgres", "postgresql", "database", "migration", "schema", "query", "index", "constraint", "transaction"]],
+  ["test", ["test", "tests", "pytest", "vitest", "jest", "assert", "assertion", "fixture", "xfail", "parametriz", "coverage"]],
+  ["container", ["docker", "container", "msys", "msys2", "pathconv", "testbed", "sandbox", "workdir", "mount"]],
+  ["cache", ["cache", "prefix", "budget", "prune", "compress", "filter", "noise", "noisy", "trace", "dedupe"]],
+  ["webhook", ["webhook", "retry", "dlq", "backoff", "idempotent", "timeout", "callback", "payload"]],
+  ["deploy", ["deploy", "release", "publish", "staging", "build", "bundle", "typecheck", "lint", "dry-run"]],
+  ["billing", ["billing", "invoice", "prorate", "refund", "dispute", "chargeback", "ledger", "reconcile", "settlement"]],
+  ["error", ["error", "exception", "traceback", "stack", "crash", "mismatch", "drift", "invalid", "fail"]],
+  ["api", ["openapi", "endpoint", "route", "router", "handler", "request", "response", "http", "status", "zod", "validation"]]
+];
+
+function extractConceptSet(textLower: string): Set<string> {
+  const concepts = new Set<string>();
+  for (const [concept, keywords] of SEMANTIC_CONCEPT_GROUPS) {
+    if (keywords.some((kw) => textLower.includes(kw))) {
+      concepts.add(concept);
+    }
+  }
+  return concepts;
+}
+
+function buildCharTrigrams(textLower: string, maxTrigrams = 160): Set<string> {
+  const cleaned = textLower.replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ").trim().replace(/\s+/g, " ");
+  const out = new Set<string>();
+  for (let i = 0; i <= cleaned.length - 3 && out.size < maxTrigrams; i++) {
+    const tri = cleaned.slice(i, i + 3);
+    if (!tri.includes(" ")) out.add(tri);
+  }
+  return out;
+}
+
+function setCosineSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  for (const item of small) {
+    if (large.has(item)) inter++;
+  }
+  return inter === 0 ? 0 : inter / Math.sqrt(a.size * b.size);
+}
+
+function isNarrowFileAsset(asset: DualLayerAsset): boolean {
+  const core = asset.portableCore;
+  if (core.kind === "playbook_delta" && core.section === "architecture") {
+    return /(?:[a-z0-9_.-]+\/)*[a-z0-9_.-]+\.(?:py|tsx?|jsx?|mjs|cjs|rs|go)\b/i.test(
+      core.statement
+    );
+  }
+  if (core.kind === "procedural_skill") {
+    return /(?:[a-z0-9_.-]+\/)*[a-z0-9_.-]+\.(?:py|tsx?|jsx?|mjs|cjs|rs|go)\b/i.test(
+      core.description
+    );
+  }
+  return false;
+}
+
+interface CochangeNeighborMatch {
+  readonly file: string;
+  readonly basename: string;
+  readonly stem: string;
+  readonly weight: number;
+}
+
+function lookupCochangeNeighborsForQuery(
+  db: DatabaseSync,
+  projectId: string,
+  rawQuery: string,
+  pathEntityTokens: readonly string[]
+): CochangeNeighborMatch[] {
+  const rawFiles =
+    rawQuery
+      .toLowerCase()
+      .match(/(?:[a-z0-9_.-]+\/)*[a-z0-9_.-]+\.(?:py|tsx?|jsx?|mjs|cjs|rs|go)\b/g) ?? [];
+  const seedFiles = new Set<string>();
+  const seedBases = new Set<string>();
+  for (const rf of rawFiles) {
+    const clean = rf.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    seedFiles.add(clean);
+    const base = clean.split("/").pop() ?? clean;
+    if (base.length >= 4) seedBases.add(base);
+  }
+  const pathSet = new Set(pathEntityTokens.filter((t) => t.length >= 4));
+  if (seedFiles.size === 0 && pathSet.size === 0) return [];
+
+  try {
+    const rows = plainRows<{ file_a: string; file_b: string; weight: number }>(
+      db
+        .prepare(
+          `SELECT file_a, file_b, weight
+           FROM file_cochanges
+           WHERE project_id = ? AND weight >= 2
+           ORDER BY weight DESC
+           LIMIT 200`
+        )
+        .all(projectId)
+    );
+    const best = new Map<string, CochangeNeighborMatch>();
+    const matchesSeed = (f: string): boolean => {
+      const base = f.split("/").pop() ?? f;
+      if (seedFiles.has(f) || seedBases.has(base)) return true;
+      const stem = base.replace(/\.[a-z0-9]+$/i, "");
+      return pathSet.has(base) || pathSet.has(stem);
+    };
+    for (const r of rows) {
+      const aHit = matchesSeed(r.file_a);
+      const bHit = matchesSeed(r.file_b);
+      if (aHit === bHit) continue;
+      const neighbor = aHit ? r.file_b : r.file_a;
+      const basename = neighbor.split("/").pop() ?? neighbor;
+      const stem = basename.replace(/\.[a-z0-9]+$/i, "");
+      const prev = best.get(neighbor);
+      const w = Number(r.weight);
+      if (!prev || w > prev.weight) {
+        best.set(neighbor, { file: neighbor, basename, stem, weight: w });
+      }
+    }
+    return [...best.values()].sort((a, b) => b.weight - a.weight).slice(0, 8);
+  } catch {
+    return [];
+  }
+}
+
 export function searchAssetsHybrid(
   db: DatabaseSync,
   params: HybridSearchParams
@@ -565,6 +689,51 @@ export function searchAssetsHybrid(
   const typeValues = params.assetTypes ? [...params.assetTypes] : [];
 
   const merged = new Map<string, HybridSearchHit>();
+  const cochangeNeighbors = lookupCochangeNeighborsForQuery(
+    db,
+    params.projectId,
+    params.query,
+    tokens.pathEntityTokens
+  );
+
+  const applyEntityAndCochangeAdjustments = (
+    asset: DualLayerAsset,
+    searchable: string,
+    mode: "latin" | "cjk_tri" | "cjk_short",
+    baseScore: number
+  ): number => {
+    let normScore = baseScore;
+    if (mode !== "latin") return normScore;
+    const lower = searchable.toLowerCase();
+    const words = new Set(lower.match(/[a-z0-9]+/g) ?? []);
+    const matchedPathEntity = tokens.pathEntityTokens.some((pt) =>
+      matchesSearchToken(pt, lower, words)
+    );
+    const matchedSymbolEntity = tokens.symbolTokens.some((st) =>
+      matchesSearchToken(st, lower, words)
+    );
+
+    let bestCochangeWeight = 0;
+    for (const cn of cochangeNeighbors) {
+      if (lower.includes(cn.basename) || (cn.stem.length >= 4 && words.has(cn.stem))) {
+        bestCochangeWeight = Math.max(bestCochangeWeight, cn.weight);
+      }
+    }
+    const matchedCochangeEntity = bestCochangeWeight > 0;
+    if (matchedCochangeEntity && !matchedPathEntity) {
+      normScore = Math.min(0.99, Number((normScore + Math.min(0.14, 0.04 * bestCochangeWeight)).toFixed(4)));
+    }
+
+    if ((tokens.pathEntityTokens.length > 0 || tokens.symbolTokens.length > 0) && !matchedPathEntity && !matchedSymbolEntity && !matchedCochangeEntity) {
+      const narrow = isNarrowFileAsset(asset);
+      if (narrow) {
+        normScore = Number((normScore * 0.25).toFixed(4));
+      } else if (tokens.pathEntityTokens.length > 0) {
+        normScore = Number((normScore * 0.35).toFixed(4));
+      }
+    }
+    return normScore;
+  };
 
   const recordRows = (
     rows: RawAssetJoinRow[],
@@ -579,20 +748,12 @@ export function searchAssetsHybrid(
       }
       const searchable = r.searchable_text ?? asset.slug;
       const ratio = computeMatchedTokenRatio(tokens, searchable, mode);
-      let normScore = scoreFn(r, ratio);
-      if (mode === "latin" && tokens.pathEntityTokens.length > 0) {
-        const lower = searchable.toLowerCase();
-        const words = new Set(lower.match(/[a-z0-9]+/g) ?? []);
-        const matchedPathEntity = tokens.pathEntityTokens.some((pt) =>
-          matchesSearchToken(pt, lower, words)
-        );
-        const matchedSymbolEntity = tokens.symbolTokens.some((st) =>
-          matchesSearchToken(st, lower, words)
-        );
-        if (!matchedPathEntity && !matchedSymbolEntity) {
-          normScore = Number((normScore * 0.35).toFixed(4));
-        }
-      }
+      const normScore = applyEntityAndCochangeAdjustments(
+        asset,
+        searchable,
+        mode,
+        scoreFn(r, ratio)
+      );
       if (normScore < minNormBm25) {
         continue;
       }
@@ -713,6 +874,114 @@ export function searchAssetsHybrid(
         )
     );
     recordRows(rows, "cjk_short", () => 0.65);
+  }
+
+  // 4. Co-change graph expansion (git/episode co-edited neighbor recall)
+  if (cochangeNeighbors.length > 0) {
+    const topNeighbors = cochangeNeighbors.slice(0, 3);
+    const likeClauses = topNeighbors.map(() => "a.searchable_text LIKE ? ESCAPE '\\'").join(" OR ");
+    const likeValues = topNeighbors.map((n) => `%${escapeLikePattern(n.basename)}%`);
+    const sql = `
+      SELECT a.*
+      FROM assets a
+      WHERE a.project_id = ?
+        AND a.policy_key_auth_context = ?
+        AND a.policy_key_tier_rank <= ?
+        AND a.muted = 0
+        AND a.status IN (${statusPlaceholders})${typeClause}
+        AND (${likeClauses})
+      ORDER BY a.confidence DESC, a.hit_count DESC
+      LIMIT ?
+    `;
+    const rows = plainRows<RawAssetJoinRow>(
+      db
+        .prepare(sql)
+        .all(
+          params.projectId,
+          params.policyKey.authContext,
+          tierRank,
+          ...statuses,
+          ...typeValues,
+          ...likeValues,
+          limit
+        )
+    );
+    for (const r of rows) {
+      if (merged.has(r.asset_id)) continue;
+      const asset = hydrateAssetRow(r);
+      if (!assertPolicyKeyAllowed(asset.policyKey, params.policyKey)) continue;
+      const lower = (r.searchable_text ?? asset.slug).toLowerCase();
+      let maxWeight = 0;
+      for (const n of topNeighbors) {
+        if (lower.includes(n.basename)) {
+          maxWeight = Math.max(maxWeight, n.weight);
+        }
+      }
+      if (maxWeight <= 0) continue;
+      const normScore = Number(Math.min(0.75, 0.45 + 0.05 * maxWeight).toFixed(4));
+      if (normScore >= minNormBm25) {
+        merged.set(asset.assetId, {
+          asset,
+          normBm25: normScore,
+          matchedTokenRatio: 0.35
+        });
+      }
+    }
+  }
+
+  // 5. Zero-dependency semantic fallback (concept synonym + char-trigram cosine) when FTS recall < 3
+  if (merged.size < 3 && tokens.latinTokens.length > 0) {
+    const queryCleanText = tokens.latinTokens.join(" ");
+    const qTrigrams = buildCharTrigrams(queryCleanText);
+    const qConcepts = extractConceptSet(`${params.query.toLowerCase()} ${tokens.latinTokens.join(" ")}`);
+    if (qTrigrams.size >= 3 || qConcepts.size > 0) {
+      const sql = `
+        SELECT a.*
+        FROM assets a
+        WHERE a.project_id = ?
+          AND a.policy_key_auth_context = ?
+          AND a.policy_key_tier_rank <= ?
+          AND a.muted = 0
+          AND a.status IN (${statusPlaceholders})${typeClause}
+        ORDER BY a.confidence DESC, a.hit_count DESC
+        LIMIT 80
+      `;
+      const candRows = plainRows<RawAssetJoinRow>(
+        db
+          .prepare(sql)
+          .all(
+            params.projectId,
+            params.policyKey.authContext,
+            tierRank,
+            ...statuses,
+            ...typeValues
+          )
+      );
+      for (const r of candRows) {
+        if (merged.has(r.asset_id)) continue;
+        const asset = hydrateAssetRow(r);
+        if (!assertPolicyKeyAllowed(asset.policyKey, params.policyKey)) continue;
+        const searchable = r.searchable_text ?? asset.slug;
+        const lower = searchable.toLowerCase();
+        const trigramCos = setCosineSimilarity(qTrigrams, buildCharTrigrams(lower));
+        const aConcepts = extractConceptSet(lower);
+        const conceptJaccard =
+          qConcepts.size > 0 && aConcepts.size > 0 ? setCosineSimilarity(qConcepts, aConcepts) : 0;
+        const semSim =
+          conceptJaccard > 0 ? 0.6 * trigramCos + 0.4 * conceptJaccard : trigramCos * 0.9;
+        if (semSim < 0.28) continue;
+
+        const baseScore = Number(Math.min(0.72, 0.24 + semSim * 0.72).toFixed(4));
+        const adjusted = applyEntityAndCochangeAdjustments(asset, searchable, "latin", baseScore);
+        if (adjusted >= minNormBm25) {
+          merged.set(asset.assetId, {
+            asset,
+            normBm25: adjusted,
+            matchedTokenRatio: Number(semSim.toFixed(4))
+          });
+        }
+      }
+    }
   }
 
   return [...merged.values()]

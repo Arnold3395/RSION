@@ -1,4 +1,7 @@
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -15,8 +18,11 @@ import {
   RsionToolBlockedError,
   createRsionMiddleware,
   discoverDaemonBaseUrl,
+  ensureNativeWindowsHookBinary,
+  findWindowsCscPath,
   readAuthToken,
-  readDaemonPidInfo
+  readDaemonPidInfo,
+  resolveNativeWindowsHookBinary
 } from "./index.js";
 import { createStubDaemonServer, type StubDaemonServer } from "./testing.js";
 
@@ -586,6 +592,72 @@ describe("@rsion/sdk-ts — Type 4 Agent Middleware (createRsionMiddleware)", ()
       expect(closed.episodeId).toBeTruthy();
     } finally {
       mw.close();
+    }
+  });
+
+  it("compiles and reuses native win32 rsion-hook.exe and completes loopback HTTP POST roundtrip", async () => {
+    if (process.platform !== "win32") return;
+
+    const cscPath = findWindowsCscPath("win32");
+    expect(cscPath).toBeTruthy();
+
+    const home = makeTempDir("native-hook");
+    const first = ensureNativeWindowsHookBinary(home, "win32");
+    expect(first.available).toBe(true);
+    expect(first.compiled).toBe(true);
+    expect(first.exePath && fs.existsSync(first.exePath)).toBe(true);
+    expect(resolveNativeWindowsHookBinary(home, "win32")).toBe(first.exePath);
+
+    // Second invocation hits SHA256 cache without recompiling
+    const second = ensureNativeWindowsHookBinary(home, "win32");
+    expect(second.available).toBe(true);
+    expect(second.compiled).toBe(false);
+    expect(second.exePath).toBe(first.exePath);
+
+    // Real loopback HTTP POST roundtrip using rsiond.pid + .auth_token discovery
+    let receivedAuth = "";
+    let receivedPath = "";
+    let receivedBody = "";
+    const server = http.createServer((req, res) => {
+      receivedPath = req.url ?? "";
+      receivedAuth = String(req.headers.authorization ?? "");
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        receivedBody = Buffer.concat(chunks).toString("utf8");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask"}}');
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const port = (server.address() as AddressInfo).port;
+      fs.writeFileSync(path.join(home, "rsiond.pid"), JSON.stringify({ pid: process.pid, port }), "utf8");
+      fs.writeFileSync(path.join(home, ".auth_token"), "tok-native-test", "utf8");
+
+      const out = await new Promise<string>((resolve, reject) => {
+        const child = spawn(first.exePath!, ["claude", "PreToolUse"], {
+          env: { ...process.env, RSION_HOME: home },
+          windowsHide: true
+        });
+        let stdout = "";
+        child.stdout.on("data", (chunk: Buffer | string) => {
+          stdout += chunk.toString();
+        });
+        child.on("error", reject);
+        child.on("close", () => resolve(stdout));
+        child.stdin.end(
+          JSON.stringify({ session_id: "s-nat", tool_name: "Bash", tool_input: { command: "pwd" } })
+        );
+      });
+      expect(JSON.parse(out.trim())).toEqual({
+        hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" }
+      });
+      expect(receivedPath).toBe("/v1/hooks/claude/PreToolUse");
+      expect(receivedAuth).toBe("Bearer tok-native-test");
+      expect(JSON.parse(receivedBody)).toMatchObject({ session_id: "s-nat", tool_name: "Bash" });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

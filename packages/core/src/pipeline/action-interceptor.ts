@@ -189,10 +189,12 @@ export class ActionInterceptor {
       let rawFix: string | undefined;
 
       if (core.kind === "strategy_gene") {
+        const hasParamGuards = (core.parameterGuards?.length ?? 0) > 0;
         wantsBlock =
           core.actionPolicy.mode === "block_recommended" &&
           ((asset.status === "proven" && asset.confidence >= 0.88) ||
-            (asset.status === "active" && asset.confidence >= 0.92));
+            (asset.status === "active" &&
+              (asset.confidence >= 0.92 || (hasParamGuards && asset.confidence >= 0.85))));
         wantsWarn =
           !wantsBlock &&
           (asset.status === "proven" || (asset.status === "active" && asset.confidence >= 0.85));
@@ -330,6 +332,32 @@ export class ActionInterceptor {
         }
       } catch {
         // Ignore invalid override regex; fall back to portable patterns.
+      }
+    }
+
+    if (compiled.parameterGuards && compiled.parameterGuards.length > 0) {
+      const target = rawCommandText.length > 0 ? rawCommandText : inspectText;
+      let matchedAnyParamCommand = false;
+      for (const pg of compiled.parameterGuards) {
+        if (!safeRegexTest(pg.commandRe, target) && !safeRegexTest(pg.commandRe, inspectText)) {
+          continue;
+        }
+        matchedAnyParamCommand = true;
+        if (pg.mustIncludeFlagRe && !safeRegexTest(pg.mustIncludeFlagRe, target)) {
+          return true;
+        }
+        if (pg.forbidFlagRe && safeRegexTest(pg.forbidFlagRe, target)) {
+          return true;
+        }
+        if (pg.requiredEnvVar) {
+          const envRe = new RegExp(`(?:^|[\\s;'"])${pg.requiredEnvVar}\\s*=`);
+          if (!envRe.test(target) && !envRe.test(inspectText)) {
+            return true;
+          }
+        }
+      }
+      if (matchedAnyParamCommand) {
+        return false;
       }
     }
 

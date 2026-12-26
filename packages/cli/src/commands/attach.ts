@@ -20,6 +20,7 @@ import {
 } from "@rsion/adapter-pi";
 import { ensureDaemonTokens } from "@rsion/daemon";
 import { formatProxyEnvLines } from "@rsion/proxy-llm";
+import { ensureNativeWindowsHookBinary } from "@rsion/sdk-ts";
 import { loadRsionConfig } from "@rsion/storage";
 import {
   getBoolFlag,
@@ -66,15 +67,15 @@ function parseTargets(
   return detected.length > 0 ? detected : ["pi", "claude", "codex"];
 }
 
-function parseTransport(raw: string | undefined): "auto" | "curl" | "node" {
+function parseTransport(raw: string | undefined): "auto" | "native" | "curl" | "node" {
   if (!raw) return "auto";
   const lower = raw.toLowerCase();
-  if (lower === "auto" || lower === "curl" || lower === "node") return lower;
-  throw new Error(`Unknown transport "${raw}". Expected: auto | curl | node`);
+  if (lower === "auto" || lower === "native" || lower === "curl" || lower === "node") return lower;
+  throw new Error(`Unknown transport "${raw}". Expected: auto | native | curl | node`);
 }
 
 /**
- * `rsion attach [pi|claude|codex|all] [--scope user|project] [--transport auto|curl|node] [--dir <path>] [--json]`
+ * `rsion attach [pi|claude|codex|all] [--scope user|project] [--transport auto|native|curl|node] [--dir <path>] [--json]`
  */
 export async function runAttachCommand(
   args: ParsedCliArgs,
@@ -95,6 +96,11 @@ export async function runAttachCommand(
   const tokens = ensureDaemonTokens(ctx.rsionHome);
   const hookFastScriptPath = resolveCliHookFastPath();
   const targets = parseTargets(targetArg, ctx, scope, workspaceRoot);
+  const nativeHookBinPath =
+    process.platform === "win32" &&
+    (transport === "native" || process.env["RSION_PREFER_NATIVE_HOOK"] === "1")
+      ? ensureNativeWindowsHookBinary(ctx.rsionHome).exePath
+      : undefined;
 
   const attached: Record<string, unknown> = {};
   let codexAttached = false;
@@ -112,6 +118,7 @@ export async function runAttachCommand(
         rsionHome: ctx.rsionHome,
         transport: transport as ClaudeHookTransport,
         daemonPort: cfg.daemon.port,
+        ...(nativeHookBinPath ? { nativeHookBinPath } : {}),
         hookFastScriptPath,
         authToken: tokens.authToken
       });
@@ -125,6 +132,7 @@ export async function runAttachCommand(
         otlpPort: cfg.daemon.otlpPort,
         otlpToken: tokens.otlpToken,
         authToken: tokens.authToken,
+        ...(nativeHookBinPath ? { nativeHookBinPath } : {}),
         hookFastScriptPath
       });
     }

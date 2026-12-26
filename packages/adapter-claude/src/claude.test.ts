@@ -544,4 +544,35 @@ describe("@rsion/adapter-claude — Hook Translator, hook-fast & Installer", () 
     expect(errOut.hookSpecificOutput?.hookEventName).toBe("PostToolUse");
     expect(errOut.hookSpecificOutput?.additionalContext).toContain("Use clean retry");
   });
+
+  it("supports native win32 rsion-hook.exe transport in buildClaudeHookCommand, installClaudeHooks, and inspectClaudeHooks", () => {
+    const dir = makeTempDir("claude-native");
+    const fakeBin = path.join(dir, "rsion-home", "bin", "rsion-hook.exe");
+    fs.mkdirSync(path.dirname(fakeBin), { recursive: true });
+    fs.writeFileSync(fakeBin, "MZ", "utf8");
+
+    const cmd = buildClaudeHookCommand("PreToolUse", {
+      transport: "native",
+      rsionHome: path.join(dir, "rsion-home"),
+      nativeHookBinPath: fakeBin,
+      platform: "win32"
+    });
+    expect(cmd).toContain("rsion-hook.exe");
+    expect(cmd).toContain("claude PreToolUse");
+
+    const settingsPath = path.join(dir, "settings.json");
+    const installed = installClaudeHooks({
+      settingsPath,
+      rsionHome: path.join(dir, "rsion-home"),
+      transport: "native",
+      nativeHookBinPath: fakeBin,
+      platform: "win32"
+    });
+    expect(installed.transport).toBe("native");
+
+    const inspected = inspectClaudeHooks({ settingsPath });
+    expect(inspected.installed).toBe(true);
+    expect(inspected.transport).toBe("native");
+    expect(inspected.events).toHaveLength(CLAUDE_HOOK_EVENTS.length);
+  });
 });

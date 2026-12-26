@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { inspectClaudeHooks } from "@rsion/adapter-claude";
 import { CODEX_HOOK_TRUST_NOTICE, inspectCodexConfig } from "@rsion/adapter-codex";
 import { isPiExtensionInstalled } from "@rsion/adapter-pi";
+import { findWindowsCscPath, resolveNativeWindowsHookBinary } from "@rsion/sdk-ts";
 import { getRsionPaths, loadRsionConfig } from "@rsion/storage";
 import { getBoolFlag, type ParsedCliArgs } from "../args.js";
 import { probeMatchingDaemon, withReadOnlyStore, type ResolvedCliContext } from "../context.js";
@@ -197,6 +198,20 @@ export async function runDoctorCommand(
       ? `Attached (${codexStatus.hooksEvents.length} events, hooks=${codexStatus.featuresHooksEnabled}, otlpLogs=${codexStatus.otelLogsConfigured})`
       : "Not attached"
   });
+
+  if (process.platform === "win32") {
+    const nativeBin = resolveNativeWindowsHookBinary(paths.home);
+    const cscPath = findWindowsCscPath();
+    checks.push({
+      name: "native_win32_hook",
+      status: nativeBin ? "ok" : "warn",
+      detail: nativeBin
+        ? `Compiled native binary ready (${nativeBin})`
+        : cscPath
+          ? `Ready to compile on \`rsion attach --transport native\` (${cscPath})`
+          : "No csc.exe compiler found (falling back to curl/node)"
+    });
+  }
 
   if (codexStatus.hooksInstalled) {
     notices.push(CODEX_HOOK_TRUST_NOTICE);

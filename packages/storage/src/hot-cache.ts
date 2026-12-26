@@ -9,11 +9,20 @@ import type {
 import { plainRow, plainRows } from "./db.js";
 import { hydrateAssetRow, type RawAssetJoinRow } from "./fts.js";
 
+export interface CompiledParameterGuard {
+  readonly commandRe: RegExp;
+  readonly mustIncludeFlagRe?: RegExp;
+  readonly forbidFlagRe?: RegExp;
+  readonly requiredEnvVar?: string;
+  readonly reason?: string;
+}
+
 export interface CompiledPreActionGuard {
   readonly asset: DualLayerAsset;
   readonly categories: ReadonlySet<ActionCategory>;
   readonly regexes: readonly RegExp[];
   readonly prefixes: readonly string[];
+  readonly parameterGuards?: readonly CompiledParameterGuard[];
 }
 
 export interface CompiledObservationFilter {
@@ -181,26 +190,40 @@ export class ProjectHotIndexCache {
           }
         }
 
-        // Pre-action guard matchers
-        if (core.commandOrActionPatterns.length > 0) {
-          const regexes: RegExp[] = [];
-          const prefixes: string[] = [];
-          for (const pat of core.commandOrActionPatterns) {
-            const compiled = tryCompileSafe(pat);
-            if (compiled) {
-              regexes.push(compiled);
-            } else if (pat.trim().length >= 2) {
-              prefixes.push(pat.trim().toLowerCase());
-            }
+        // Pre-action guard matchers (regex/prefix + parameterized flag/env constraints)
+        const regexes: RegExp[] = [];
+        const prefixes: string[] = [];
+        for (const pat of core.commandOrActionPatterns) {
+          const compiled = tryCompileSafe(pat);
+          if (compiled) {
+            regexes.push(compiled);
+          } else if (pat.trim().length >= 2) {
+            prefixes.push(pat.trim().toLowerCase());
           }
-          if (regexes.length > 0 || prefixes.length > 0) {
-            preActionGuards.push({
-              asset,
-              categories: new Set(core.triggerCategories),
-              regexes,
-              prefixes
-            });
-          }
+        }
+        const compiledParamGuards: CompiledParameterGuard[] = [];
+        for (const pg of core.parameterGuards ?? []) {
+          const cmdRe = tryCompileSafe(pg.commandRegex);
+          if (!cmdRe) continue;
+          const mustRe = pg.mustIncludeFlagRegex ? tryCompileSafe(pg.mustIncludeFlagRegex) : undefined;
+          const forbidRe = pg.forbidFlagRegex ? tryCompileSafe(pg.forbidFlagRegex) : undefined;
+          if (!mustRe && !forbidRe && !pg.requiredEnvVar) continue;
+          compiledParamGuards.push({
+            commandRe: cmdRe,
+            ...(mustRe ? { mustIncludeFlagRe: mustRe } : {}),
+            ...(forbidRe ? { forbidFlagRe: forbidRe } : {}),
+            ...(pg.requiredEnvVar ? { requiredEnvVar: pg.requiredEnvVar } : {}),
+            ...(pg.reason ? { reason: pg.reason } : {})
+          });
+        }
+        if (regexes.length > 0 || prefixes.length > 0 || compiledParamGuards.length > 0) {
+          preActionGuards.push({
+            asset,
+            categories: new Set(core.triggerCategories),
+            regexes,
+            prefixes,
+            ...(compiledParamGuards.length > 0 ? { parameterGuards: compiledParamGuards } : {})
+          });
         }
 
         if (asset.pinned || asset.status === "proven") {

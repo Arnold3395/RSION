@@ -38,3 +38,11 @@ export {
   type RsionMiddlewareOptions,
   type WrapToolOptions
 } from "./middleware.js";
+
+export {
+  NATIVE_WINDOWS_HOOK_CS_SOURCE,
+  ensureNativeWindowsHookBinary,
+  findWindowsCscPath,
+  resolveNativeWindowsHookBinary,
+  type EnsureNativeHookResult
+} from "./native-hook-win32.js";

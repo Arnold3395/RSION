@@ -5,14 +5,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { DEFAULT_PORTS } from "@rsion/uhal";
-import { resolveRsionHome } from "@rsion/sdk-ts";
+import { resolveRsionHome, resolveNativeWindowsHookBinary, ensureNativeWindowsHookBinary } from "@rsion/sdk-ts";
 import { CODEX_HOOK_EVENTS, type CodexHookEventName } from "./translator.js";
 
 export const CODEX_HOOK_TRUST_NOTICE =
   "Run /hooks in Codex CLI once to approve RSION hooks";
 
-export type CodexHookTransport = "auto" | "curl" | "node";
-export type ResolvedCodexTransport = "curl" | "node";
+export type CodexHookTransport = "auto" | "native" | "curl" | "node";
+export type ResolvedCodexTransport = "native" | "curl" | "node";
 
 export interface CodexHookEntry {
   type: "command";
@@ -40,6 +40,8 @@ export interface CodexInstallOptions {
   otlpToken?: string;
   /** Override master auth token for `.curl_auth` (only used by hook curl transport, NEVER written to config.toml). */
   authToken?: string;
+  /** Override path to compiled native Windows hook executable (`rsion-hook.exe`). */
+  nativeHookBinPath?: string;
   /** Path to `hook-fast.js` for `node` transport. */
   hookFastScriptPath?: string;
   /** Target OS platform override (defaults to `process.platform`). */
@@ -117,7 +119,11 @@ function toForwardSlashes(p: string): string {
 }
 
 export function isRsionCodexCommand(command: string): boolean {
-  return command.includes("hook-fast.js") || command.includes("/v1/hooks/codex/");
+  return (
+    command.includes("rsion-hook.exe") ||
+    command.includes("hook-fast.js") ||
+    command.includes("/v1/hooks/codex/")
+  );
 }
 
 export function resolveCodexDir(override?: string): string {
@@ -139,9 +145,18 @@ export function isCodexCurlAvailable(platform: NodeJS.Platform = process.platfor
 
 export function resolveCodexTransport(
   requested: CodexHookTransport = "auto",
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  nativeHookBinPath?: string
 ): ResolvedCodexTransport {
-  if (requested === "curl" || requested === "node") return requested;
+  if (requested === "native" || requested === "curl" || requested === "node") return requested;
+  if (
+    platform === "win32" &&
+    (nativeHookBinPath || process.env["RSION_PREFER_NATIVE_HOOK"] === "1") &&
+    nativeHookBinPath &&
+    fs.existsSync(nativeHookBinPath)
+  ) {
+    return "native";
+  }
   return isCodexCurlAvailable(platform) ? "curl" : "node";
 }
 
@@ -238,6 +253,7 @@ export function buildCodexHookCommand(
     transport: ResolvedCodexTransport;
     rsionHome: string;
     daemonPort?: number;
+    nativeHookBinPath?: string;
     hookFastScriptPath?: string;
     platform?: NodeJS.Platform;
     timeoutMs?: number;
@@ -247,6 +263,16 @@ export function buildCodexHookCommand(
   const platform = options.platform ?? process.platform;
   const port = options.daemonPort ?? DEFAULT_PORTS.daemon;
   const url = `http://127.0.0.1:${port}/v1/hooks/codex/${event}`;
+
+  if (options.transport === "native") {
+    const nativeBinFwd = toForwardSlashes(
+      path.resolve(options.nativeHookBinPath ?? path.join(options.rsionHome, "bin", "rsion-hook.exe"))
+    );
+    if (platform === "win32") {
+      return `& '${escapePowerShellSingleQuoted(nativeBinFwd)}' codex ${event}; exit 0`;
+    }
+    return `"${nativeBinFwd}" codex ${event} || exit 0`;
+  }
 
   if (options.transport === "curl") {
     const curlAuthFwd = toForwardSlashes(path.join(options.rsionHome, ".curl_auth"));
@@ -397,7 +423,13 @@ export function installCodexHooks(options: CodexInstallOptions = {}): CodexInsta
   const platform = options.platform ?? process.platform;
   const codexDir = resolveCodexDir(options.codexDir);
   const rsionHome = resolveRsionHome(options.rsionHome);
-  const transport = resolveCodexTransport(options.transport ?? "auto", platform);
+  let resolvedNativeBin =
+    options.nativeHookBinPath ??
+    resolveNativeWindowsHookBinary(rsionHome, platform);
+  if ((options.transport === "native" || process.env["RSION_PREFER_NATIVE_HOOK"] === "1") && platform === "win32" && !resolvedNativeBin) {
+    resolvedNativeBin = ensureNativeWindowsHookBinary(rsionHome, platform).exePath;
+  }
+  const transport = resolveCodexTransport(options.transport ?? "auto", platform, resolvedNativeBin);
   const daemonPort = options.daemonPort ?? DEFAULT_PORTS.daemon;
   const otlpPort = options.otlpPort ?? DEFAULT_PORTS.otlp;
 
@@ -457,6 +489,7 @@ export function installCodexHooks(options: CodexInstallOptions = {}): CodexInsta
       transport,
       rsionHome,
       daemonPort,
+      nativeHookBinPath: resolvedNativeBin,
       hookFastScriptPath: options.hookFastScriptPath,
       platform
     });
@@ -606,7 +639,13 @@ export function inspectCodexConfig(
           for (const h of group.hooks) {
             if (h && typeof h.command === "string" && isRsionCodexCommand(h.command)) {
               if (!hooksEvents.includes(event)) hooksEvents.push(event);
-              if (!transport) transport = h.command.includes("hook-fast.js") ? "node" : "curl";
+              if (!transport) {
+                transport = h.command.includes("rsion-hook.exe")
+                  ? "native"
+                  : h.command.includes("hook-fast.js")
+                    ? "node"
+                    : "curl";
+              }
             }
           }
         }

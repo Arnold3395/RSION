@@ -21,6 +21,16 @@ export const HostOverlaySchema = z.object({
 });
 export type HostOverlay = z.infer<typeof HostOverlaySchema>;
 
+/** Declarative parameterized pre-action rule synthesized from failed -> recovered shell diffs */
+export const ParameterGuardRuleSchema = z.object({
+  commandRegex: z.string().min(2).max(200),
+  mustIncludeFlagRegex: z.string().min(1).max(200).optional(),
+  forbidFlagRegex: z.string().min(1).max(200).optional(),
+  requiredEnvVar: z.string().regex(/^[A-Z_][A-Z0-9_]{1,63}$/).optional(),
+  reason: z.string().min(3).max(240).optional()
+});
+export type ParameterGuardRule = z.infer<typeof ParameterGuardRuleSchema>;
+
 /** Asset Type 1: Atomic Strategy Genes & Pitfall Antibodies */
 export const StrategyGeneCoreSchema = z.object({
   kind: z.literal("strategy_gene"),
@@ -29,6 +39,7 @@ export const StrategyGeneCoreSchema = z.object({
   triggerCategories: z.array(ActionCategorySchema).min(1),
   triggerKeywords: z.array(z.string()).default([]),
   commandOrActionPatterns: z.array(z.string()).default([]),
+  parameterGuards: z.array(ParameterGuardRuleSchema).max(6).default([]),
   errorSignatures: z.array(z.string()).default([]),
   failureHistory: z
     .array(

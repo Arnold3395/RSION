@@ -206,8 +206,8 @@ export function recordOutcomeAndTransition(
       prev === "suspect" && next === "active" ? params.currentDriftAnchors : undefined;
     finalAsset = store.updateAssetStatus(assetId, next, refreshAnchors) ?? updated;
 
-    // When a strategy_gene promotes active -> proven with zero failures, safe patterns,
-    // and NO pattern matching any passing `status === "ok"` action in recent episodes,
+    // When a strategy_gene promotes active -> proven with zero failures, safe patterns or parameter guards,
+    // and NO pattern/guard matching any passing `status === "ok"` action in recent episodes,
     // upgrade actionPolicy.mode to block_recommended for runtime L2 PreActionGuard blocking.
     if (
       prev === "active" &&
@@ -219,13 +219,17 @@ export function recordOutcomeAndTransition(
       const safePatterns = finalAsset.portableCore.commandOrActionPatterns.filter(
         (p) => p.trim().length > 0 && validateSafeRegex(p).safe
       );
+      const paramGuards = finalAsset.portableCore.parameterGuards ?? [];
       if (
-        safePatterns.length > 0 &&
+        (safePatterns.length > 0 || paramGuards.length > 0) &&
         !hasGenePatternMatchingOkActionInProject(
           store,
           finalAsset.projectId,
           safePatterns,
-          finalAsset.portableCore.triggerCategories
+          finalAsset.portableCore.triggerCategories,
+          undefined,
+          10,
+          paramGuards
         )
       ) {
         const promotedGene: DualLayerAsset = {
@@ -434,6 +438,7 @@ export async function patchSkillFromCoverage(params: {
   driftAnchors?: Record<string, string>;
   maxProjectMutationsPer24h?: number;
   maxActiveAssetsPerNiche?: number;
+  tier?: "tier1" | "tier2";
 }): Promise<PinPatchResult> {
   const existing = params.store.getAsset(params.skillAssetId);
   if (!existing || existing.portableCore.kind !== "procedural_skill") {
@@ -467,8 +472,11 @@ export async function patchSkillFromCoverage(params: {
     `Preserve all non-failing steps verbatim. Output surgical patches ONLY for failing/skipped steps.`
   ].join("\n");
 
+  const effectiveTier: "tier1" | "tier2" =
+    existing.status === "patching" || existing.failCount >= 2 ? "tier2" : (params.tier ?? "tier1");
+
   const invoke = await params.router.tryInvokeStructured({
-    tier: "tier2",
+    tier: effectiveTier,
     operation: "pin_patch",
     projectId: existing.projectId,
     episodeId: params.episode.episodeId,

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import type { CloudRouter } from "@rsion/cloud-router";
 import { isCloudReflectionAllowed, validateSafeRegex } from "@rsion/security";
 import type { RsionStore } from "@rsion/storage";
@@ -33,6 +34,7 @@ import {
   patchSkillFromCoverage,
   recordOutcomeAndTransition
 } from "./plasticity.js";
+import { runLocalMetaRsiSweep } from "./meta-rsi.js";
 
 const PLAYBOOK_OVERLAP_STOPWORDS = new Set([
   "src",
@@ -186,6 +188,106 @@ function extractEditedSourceFileAnchors(events: readonly CanonicalEvent[]): stri
     }
   }
   return [...seen];
+}
+
+const REUSABLE_SUBSYSTEM_DIRS = new Set([
+  "handlers",
+  "exporters",
+  "importers",
+  "routes",
+  "controllers",
+  "migrations",
+  "validators",
+  "serializers",
+  "middleware",
+  "services",
+  "adapters"
+]);
+
+function extractEpisodeFilePaths(events: readonly CanonicalEvent[]): string[] {
+  const seen = new Set<string>();
+  const pathRe = /(?:[a-z0-9_.-]+\/)*[a-z0-9_.-]+\.(?:py|tsx?|jsx?|mjs|cjs|rs|go)\b/gi;
+  for (const ev of events) {
+    if (ev.type !== "AgentAction") continue;
+    if (ev.actionCategory !== "file_write" && ev.actionCategory !== "file_read") continue;
+    const params = ev.paramsRedacted as Record<string, unknown>;
+    const rawCandidates: string[] = [];
+    for (const key of ["path", "file_path", "filePath", "target_file", "target"]) {
+      const val = params[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        rawCandidates.push(val);
+      }
+    }
+    const serialized = JSON.stringify(params);
+    for (const m of serialized.match(pathRe) ?? []) {
+      rawCandidates.push(m);
+    }
+    for (const raw of rawCandidates) {
+      const norm = raw.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+|\/+$/g, "").toLowerCase();
+      if (
+        norm.includes("/tests/") ||
+        norm.includes("/testing/") ||
+        norm.startsWith("tests/") ||
+        norm.startsWith("testing/")
+      ) {
+        continue;
+      }
+      const base = norm.split("/").pop() ?? norm;
+      if (base.length < 4 || /^test_/.test(base) || /\.(?:test|spec)\.[a-z]+$/.test(base)) {
+        continue;
+      }
+      seen.add(norm);
+    }
+  }
+  return [...seen];
+}
+
+function computeWorkflowFingerprint(
+  events: readonly CanonicalEvent[],
+  editedSourceFiles: readonly string[]
+): string {
+  const cats: string[] = [];
+  const cmdTokens = new Set<string>();
+  const dirTokens = new Set<string>();
+
+  for (const ev of events) {
+    if (ev.type !== "AgentAction") continue;
+    if (cats.length === 0 || cats[cats.length - 1] !== ev.actionCategory) {
+      if (cats.length < 6) cats.push(ev.actionCategory);
+    }
+    if (ev.actionCategory === "shell") {
+      const norm = ev.canonicalAction.toLowerCase();
+      cmdTokens.add(norm);
+      const rawCmd =
+        typeof ev.paramsRedacted["command"] === "string" ? ev.paramsRedacted["command"] : "";
+      const npmRun = /\b(?:pnpm|npm|yarn)\s+(?:run\s+)?([a-z0-9_.:-]+)/i.exec(rawCmd);
+      if (npmRun?.[1]) cmdTokens.add(`script:${npmRun[1].toLowerCase()}`);
+    } else if (ev.actionCategory === "file_write") {
+      const params = ev.paramsRedacted as Record<string, unknown>;
+      const rawPath = String(
+        params["path"] ?? params["file_path"] ?? params["filePath"] ?? params["target_file"] ?? ""
+      ).replace(/\\/g, "/");
+      for (const seg of rawPath.toLowerCase().split("/")) {
+        if (REUSABLE_SUBSYSTEM_DIRS.has(seg)) {
+          dirTokens.add(seg);
+        }
+      }
+    }
+  }
+
+  const targetAnchor =
+    dirTokens.size > 0
+      ? [...dirTokens].sort().join(",")
+      : editedSourceFiles.length === 1
+        ? editedSourceFiles[0]!
+        : editedSourceFiles.length > 1
+          ? `multi:${[...editedSourceFiles].sort().slice(0, 3).join(",")}`
+          : "cmd";
+
+  return `wf:${cats.join(">")}|${[...cmdTokens].sort().slice(0, 4).join(",")}|${targetAnchor}`.slice(
+    0,
+    160
+  );
 }
 
 export interface ConsolidationResult {
@@ -548,6 +650,7 @@ export class ConsolidationRunner {
   private readonly verifierRegistry: VerifierRegistry;
   private readonly verifierContext: Partial<VerifierContext>;
   private readonly syncMirror: boolean;
+  private readonly seededGitCochangeProjects = new Set<string>();
 
   constructor(options: ConsolidationRunnerOptions) {
     this.store = options.store;
@@ -797,10 +900,27 @@ export class ConsolidationRunner {
 
     // 2. Tier 0 ($0) deterministic friction gate + Warm Steady-State Cooldown
     const analysis = analyzeEpisodeFriction(events, allOutcomes);
+    const activeAnalyzerPolicy = this.store.getActiveMetaPolicy("analyzer");
+    const policyTier1 =
+      typeof activeAnalyzerPolicy?.config["frictionThresholdTier1"] === "number"
+        ? Math.max(5, Math.min(80, Number(activeAnalyzerPolicy.config["frictionThresholdTier1"])))
+        : undefined;
+    const effectiveTier1 = Math.min(
+      this.config.reflection.frictionThresholdTier1,
+      policyTier1 ?? this.config.reflection.frictionThresholdTier1
+    );
     const tierDecision = selectReflectionTier(analysis, {
-      tier1: this.config.reflection.frictionThresholdTier1,
+      tier1: effectiveTier1,
       tier2: this.config.reflection.frictionThresholdTier2
     });
+    const editedSourceFiles = extractEditedSourceFileAnchors(events);
+    const workflowOccurrences = analysis.isMultiStepVerified
+      ? this.store.recordWorkflowFingerprint(
+          episode.projectId,
+          computeWorkflowFingerprint(events, editedSourceFiles),
+          episodeId
+        )
+      : 0;
     const hasUncoveredNoisyOutput =
       analysis.hasOversizedNoisyOutput && analysis.noisyObservations.length > appliedObsFilterCount;
     const mockProvider = this.router.getMockProvider();
@@ -808,6 +928,62 @@ export class ConsolidationRunner {
       mockProvider.hasForcedOutput("distill_gene") ||
       mockProvider.hasForcedOutput("curate_playbook") ||
       mockProvider.hasForcedOutput("synthesize_filter");
+
+    // Seed git commit file co-changes once per git repo project & record current passing co-edits
+    if (project?.resolverType === "git_repo" && project.workspaceRoot && !this.seededGitCochangeProjects.has(episode.projectId)) {
+      this.seededGitCochangeProjects.add(episode.projectId);
+      try {
+        const gitLog = execFileSync(
+          "git",
+          ["log", "--name-only", "-n", "60", "--pretty=format:__COMMIT__"],
+          {
+            cwd: project.workspaceRoot,
+            encoding: "utf8",
+            timeout: 2000,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "ignore"]
+          }
+        );
+        let batch: string[] = [];
+        const flushBatch = () => {
+          const codeFiles = batch.filter(
+            (f) =>
+              /\.(?:py|tsx?|jsx?|mjs|cjs|rs|go)$/i.test(f) &&
+              !/tests?\/|testing\/|^test_|\.(?:test|spec)\./i.test(f)
+          );
+          if (codeFiles.length >= 2) {
+            this.store.recordFileCochanges(episode.projectId, codeFiles, 1);
+          }
+          batch = [];
+        };
+        for (const rawLine of gitLog.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (line === "__COMMIT__") flushBatch();
+          else if (line.length > 0) batch.push(line);
+        }
+        flushBatch();
+      } catch {
+        // Non-git or unavailable workspace; skip historical git seed safely
+      }
+    }
+    if (verifyRes.finalOutcome.outcome === "verified_pass") {
+      const episodeFiles = extractEpisodeFilePaths(events);
+      if (episodeFiles.length >= 2) {
+        this.store.recordFileCochanges(episode.projectId, episodeFiles, 2);
+      }
+    }
+
+    const maybeRunMetaRsi = (): void => {
+      const everyN = this.config.reflection.metaRsiEveryNEpisodes;
+      if (everyN <= 0) return;
+      const completedCount = this.store.countCompletedEpisodes(episode.projectId);
+      if (completedCount > 0 && completedCount % everyN === 0) {
+        const sweep = runLocalMetaRsiSweep(this.store, episode.projectId);
+        if (sweep.some((r) => r.promoted && r.component === "retriever")) {
+          roversiMutated = true;
+        }
+      }
+    };
 
     let warmSteadyStateCoveredSkip = false;
     if (
@@ -829,7 +1005,6 @@ export class ConsolidationRunner {
         (a) => a.status === "active" || a.status === "proven" || a.status === "scripted_tool"
       );
       const hasSuspectAsset = projectAssets.some((a) => a.status === "suspect");
-      const editedSourceFiles = extractEditedSourceFileAnchors(events);
       const hasUncoveredEditedSourceFile =
         editedSourceFiles.length > 0 &&
         !hasActiveL1OrL2Intervention &&
@@ -855,13 +1030,14 @@ export class ConsolidationRunner {
 
     if (tierDecision === "skip" || warmSteadyStateCoveredSkip) {
       updateBaselineIfSubstantive();
-      if (roversiMutated && this.syncMirror) {
-        this.store.syncMirrorForProject(episode.projectId);
-      }
       this.store.closeEpisode(episodeId, {
         frictionScore: analysis.score,
         reflectionState: "skipped_low_friction"
       });
+      maybeRunMetaRsi();
+      if (roversiMutated && this.syncMirror) {
+        this.store.syncMirrorForProject(episode.projectId);
+      }
       return {
         episodeId,
         projectId: episode.projectId,
@@ -884,13 +1060,14 @@ export class ConsolidationRunner {
       )
     ) {
       updateBaselineIfSubstantive();
-      if (roversiMutated && this.syncMirror) {
-        this.store.syncMirrorForProject(episode.projectId);
-      }
       this.store.closeEpisode(episodeId, {
         frictionScore: analysis.score,
         reflectionState: "completed_local_only"
       });
+      maybeRunMetaRsi();
+      if (roversiMutated && this.syncMirror) {
+        this.store.syncMirrorForProject(episode.projectId);
+      }
       return {
         episodeId,
         projectId: episode.projectId,
@@ -954,12 +1131,36 @@ export class ConsolidationRunner {
     const hasActiveProjectSkill = existingSkills.some(
       (s) => s.status === "active" || s.status === "proven" || s.status === "scripted_tool"
     );
+    const distinctShellCanonicalActions = new Set(
+      events
+        .filter(
+          (e): e is Extract<CanonicalEvent, { type: "AgentAction" }> =>
+            e.type === "AgentAction" && e.actionCategory === "shell"
+        )
+        .map((e) => e.canonicalAction)
+    );
+    const minSkillOccurrences = this.config.reflection.skillDistillMinOccurrences;
+    const isSingleFileBugfixOnly =
+      editedSourceFiles.length === 1 &&
+      !analysis.hasUserCorrection &&
+      !analysis.hasOversizedNoisyOutput &&
+      distinctShellCanonicalActions.size <= 1;
+    const meetsOccurrenceOrExplicitSignal =
+      workflowOccurrences >= minSkillOccurrences ||
+      ((analysis.hasErrorRecovery || analysis.hasUserCorrection) && !isSingleFileBugfixOnly) ||
+      mockProvider.hasForcedOutput("distill_skill");
     const shouldRunSkillDistill =
       tierDecision === "tier2" &&
       analysis.isMultiStepVerified &&
       !shouldSkipRedundantSkill &&
+      meetsOccurrenceOrExplicitSignal &&
       (hasHighFrictionSkillSignal ||
         (hasMultiCategoryWorkflow && (!hasActiveProjectSkill || touchedAssets.size === 0)));
+
+    const skillDistillTier: "tier1" | "tier2" =
+      editedSourceFiles.length >= 2 && analysis.hasErrorRecovery
+        ? "tier2"
+        : this.config.reflection.skillDistillTier;
 
     const runPinPatchForFailingSkills = async (targetSlugs?: readonly string[]): Promise<void> => {
       const targetIds = new Set<string>(analysis.failingSkillAssetIds);
@@ -970,12 +1171,27 @@ export class ConsolidationRunner {
           if (bySlug) targetIds.add(bySlug.assetId);
         }
       }
+      const nowMs = Date.now();
       for (const skillId of targetIds) {
         if (hitBudgetCap) break;
         const covSteps: CoverageStepRecord[] = [];
         for (const ev of events) {
           if (ev.type === "InterventionTelemetry" && ev.assetId === skillId && ev.coverageSteps) {
             covSteps.push(...ev.coverageSteps);
+          }
+        }
+        const existingSkill = this.store.getAsset(skillId);
+        const hasExplicitFailedStep = covSteps.some((c) => c.state === "failed");
+        if (existingSkill && !mockProvider.hasForcedOutput("pin_patch") && !hasExplicitFailedStep) {
+          const lastPatchAt = this.store
+            .getRevisions(skillId)
+            .filter((r) => r.changeReason.startsWith("pin_patch:"))
+            .reduce((max, r) => Math.max(max, r.createdAt), 0);
+          if (
+            existingSkill.failCount < this.config.reflection.pinPatchMinFailures ||
+            (lastPatchAt > 0 && nowMs - lastPatchAt < this.config.reflection.pinPatchCooldownMs)
+          ) {
+            continue;
           }
         }
         const patchRes = await patchSkillFromCoverage({
@@ -987,7 +1203,8 @@ export class ConsolidationRunner {
           episodeCoverage: covSteps,
           driftAnchors,
           maxProjectMutationsPer24h: this.config.budget.maxProjectMutationsPer24h,
-          maxActiveAssetsPerNiche: this.config.budget.maxActiveAssetsPerNiche
+          maxActiveAssetsPerNiche: this.config.budget.maxActiveAssetsPerNiche,
+          tier: this.config.reflection.pinPatchTier
         });
         totalCostUsd += patchRes.costUsd;
         if (patchRes.budgetExceeded) {
@@ -1066,7 +1283,8 @@ export class ConsolidationRunner {
             description:
               a.portableCore.kind === "procedural_skill" ? a.portableCore.description : ""
           })),
-          allowedScriptedToolBinaries: this.config.security.allowedScriptedToolBinaries
+          allowedScriptedToolBinaries: this.config.security.allowedScriptedToolBinaries,
+          tier: skillDistillTier
         });
         totalCostUsd += skillRes.costUsd;
         if (skillRes.budgetExceeded) hitBudgetCap = true;
@@ -1110,7 +1328,8 @@ export class ConsolidationRunner {
       if (!hitBudgetCap) {
         const shouldRunStage2Skill =
           !shouldSkipRedundantSkill &&
-          (planRes.skillAction === "create" || planRes.skillAction === "update_existing");
+          ((planRes.skillAction === "create" && meetsOccurrenceOrExplicitSignal) ||
+            planRes.skillAction === "update_existing");
         if (shouldRunStage2Skill) {
           const skillRes = await distillContrastiveSkill({
             router: this.router,
@@ -1129,7 +1348,8 @@ export class ConsolidationRunner {
               planRes.skillAction === "update_existing" && planRes.targetSkillSlug
                 ? planRes.targetSkillSlug
                 : undefined,
-            allowedScriptedToolBinaries: this.config.security.allowedScriptedToolBinaries
+            allowedScriptedToolBinaries: this.config.security.allowedScriptedToolBinaries,
+            tier: skillDistillTier
           });
           totalCostUsd += skillRes.costUsd;
           if (skillRes.budgetExceeded) hitBudgetCap = true;
@@ -1152,7 +1372,8 @@ export class ConsolidationRunner {
         const safePatterns = core.commandOrActionPatterns.filter(
           (p) => p.trim().length > 0 && validateSafeRegex(p).safe
         );
-        const hasSafePatterns = safePatterns.length > 0;
+        const paramGuards = core.parameterGuards ?? [];
+        const hasGuardSignals = safePatterns.length > 0 || paramGuards.length > 0;
         const matchesPassingEpisodeAction =
           core.actionPolicy.mode === "block_recommended" &&
           hasGenePatternMatchingOkActionInProject(
@@ -1161,12 +1382,13 @@ export class ConsolidationRunner {
             safePatterns,
             core.triggerCategories,
             events,
-            10
+            10,
+            paramGuards
           );
         const mode =
           core.actionPolicy.mode === "block_recommended" &&
           candidate.confidence >= 0.85 &&
-          hasSafePatterns &&
+          hasGuardSignals &&
           !matchesPassingEpisodeAction
             ? "block_recommended"
             : "advise";
@@ -1240,6 +1462,21 @@ export class ConsolidationRunner {
             prev.commandOrActionPatterns,
             next.commandOrActionPatterns
           ),
+          parameterGuards: [
+            ...(prev.parameterGuards ?? []),
+            ...(next.parameterGuards ?? [])
+          ]
+            .filter(
+              (pg, idx, arr) =>
+                arr.findIndex(
+                  (x) =>
+                    x.commandRegex === pg.commandRegex &&
+                    x.mustIncludeFlagRegex === pg.mustIncludeFlagRegex &&
+                    x.forbidFlagRegex === pg.forbidFlagRegex &&
+                    x.requiredEnvVar === pg.requiredEnvVar
+                ) === idx
+            )
+            .slice(0, 6),
           errorSignatures: mergeUnique(prev.errorSignatures, next.errorSignatures),
           failureHistory: mergedFailureHistory,
           deadEnds: mergeUnique(prev.deadEnds, next.deadEnds).slice(0, 8),
@@ -1355,18 +1592,19 @@ export class ConsolidationRunner {
 
     updateBaselineIfSubstantive();
 
-    // 6. Sync human-readable `~/.rsion/` mirror OUTSIDE any SQLite transaction
-    const mutated = admittedAssetIds.length > 0 || evictedAssetIds.length > 0 || roversiMutated;
-    if (mutated && this.syncMirror) {
-      this.store.syncMirrorForProject(episode.projectId);
-    }
-
     const finalState =
       hitBudgetCap && admittedAssetIds.length === 0 ? "skipped_budget" : "completed";
     this.store.closeEpisode(episodeId, {
       frictionScore: analysis.score,
       reflectionState: finalState
     });
+    maybeRunMetaRsi();
+
+    // 6. Sync human-readable `~/.rsion/` mirror OUTSIDE any SQLite transaction
+    const mutated = admittedAssetIds.length > 0 || evictedAssetIds.length > 0 || roversiMutated;
+    if (mutated && this.syncMirror) {
+      this.store.syncMirrorForProject(episode.projectId);
+    }
 
     return {
       episodeId,

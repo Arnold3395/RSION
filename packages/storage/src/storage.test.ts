@@ -1252,4 +1252,133 @@ describe("@rsion/storage", () => {
     expect(capHit!.normBm25).toBeGreaterThanOrEqual(0.3);
     expect(sweHits.some((h) => h.asset.assetId === "pb-swe-skipping")).toBe(false);
   });
+
+  it("supports Migration v3 workflow_fingerprints, file_cochanges, 0.25 narrow dampening, and zero-dep semantic fallback", () => {
+    const home = makeTempDir("rsion-v3-");
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const projectId = "git:github.com/org/v3-features";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+    store.upsertProject({ projectId, resolverType: "git_repo" });
+
+    // 1. Workflow fingerprints & completed episodes count
+    expect(store.getWorkflowFingerprintCount(projectId, "fp-multi-step")).toBe(0);
+    expect(store.recordWorkflowFingerprint(projectId, "fp-multi-step", "ep-1")).toBe(1);
+    expect(store.recordWorkflowFingerprint(projectId, "fp-multi-step", "ep-2")).toBe(2);
+    expect(store.getWorkflowFingerprintCount(projectId, "fp-multi-step")).toBe(2);
+
+    const { episode: epDone } = store.ensureImplicitSession({
+      sessionId: "sess-done-1",
+      projectId,
+      hostId: "pi",
+      policyKey: pk
+    });
+    store.closeEpisode(epDone.episodeId, { frictionScore: 10, reflectionState: "completed" });
+    expect(store.countCompletedEpisodes(projectId)).toBe(1);
+
+    // 2. Co-change graph expansion + 0.25 narrow-file dampening
+    store.recordFileCochanges(projectId, ["src/alpha.ts", "src/beta.ts"], 2);
+    const neighbors = store.getCochangeNeighbors(projectId, ["src/alpha.ts"]);
+    expect(neighbors).toHaveLength(1);
+    expect(neighbors[0]?.file).toBe("src/beta.ts");
+    expect(neighbors[0]?.weight).toBe(2);
+
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "pb-cochange-beta",
+        projectId,
+        assetType: "playbook_delta",
+        slug: "beta-invariant",
+        nicheBucket: "arch:beta",
+        status: "active",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "playbook_delta",
+          entryKind: "empirical_invariant",
+          section: "architecture",
+          statement: "src/beta.ts validates Widget schema contracts cleanly before serialization",
+          rationale: "Co-edited with alpha",
+          priority: 80,
+          tokenEstimate: 18,
+          verifiedEvidenceRef: { episodeId: "ep-b", verifierId: "cli_code_git", outcome: "verified_pass" }
+        },
+        confidence: 0.92,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_beta" }
+    );
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "pb-narrow-gamma",
+        projectId,
+        assetType: "playbook_delta",
+        slug: "gamma-unrelated",
+        nicheBucket: "arch:gamma",
+        status: "active",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "playbook_delta",
+          entryKind: "empirical_invariant",
+          section: "architecture",
+          statement: "src/gamma.py owns Widget helper fallback for unrelated widgets",
+          rationale: "Unrelated file",
+          priority: 60,
+          tokenEstimate: 18,
+          verifiedEvidenceRef: { episodeId: "ep-g", verifierId: "cli_code_git", outcome: "verified_pass" }
+        },
+        confidence: 0.85,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_gamma" }
+    );
+
+    const coHits = store.searchAssets({
+      projectId,
+      policyKey: pk,
+      query: "Fix Widget handling in src/alpha.ts"
+    });
+    const betaHit = coHits.find((h) => h.asset.assetId === "pb-cochange-beta");
+    expect(betaHit).toBeDefined();
+    expect(betaHit!.normBm25).toBeGreaterThanOrEqual(0.5);
+
+    // 3. Zero-dependency char-3gram semantic fallback when FTS hits < 3
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "pb-auth-semantic",
+        projectId,
+        assetType: "playbook_delta",
+        slug: "authentication-handshake-guard",
+        nicheBucket: "pitfall:auth",
+        status: "active",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "playbook_delta",
+          entryKind: "empirical_invariant",
+          section: "pitfalls",
+          statement: "Always verify authentication handshake before opening websocket tunnel",
+          rationale: "Semantic match test",
+          priority: 75,
+          tokenEstimate: 16,
+          verifiedEvidenceRef: { episodeId: "ep-a", verifierId: "cli_code_git", outcome: "verified_pass" }
+        },
+        confidence: 0.9,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_semantic" }
+    );
+
+    const semHits = store.searchAssets({
+      projectId,
+      policyKey: pk,
+      query: "authentiction handshak websockett",
+      minNormBm25: 0.25
+    });
+    expect(semHits.some((h) => h.asset.assetId === "pb-auth-semantic")).toBe(true);
+  });
 });
