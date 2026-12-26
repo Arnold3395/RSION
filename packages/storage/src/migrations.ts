@@ -283,6 +283,31 @@ CREATE TABLE IF NOT EXISTS project_baselines (
   PRIMARY KEY (project_id, niche_bucket)
 );
 `
+  },
+  {
+    version: 3,
+    name: "003_workflow_fingerprints_and_cochange",
+    sql: `
+CREATE TABLE IF NOT EXISTS workflow_fingerprints (
+  project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+  fingerprint TEXT NOT NULL,
+  hit_count INTEGER NOT NULL DEFAULT 1,
+  first_episode_id TEXT NOT NULL,
+  last_episode_id TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, fingerprint)
+);
+CREATE TABLE IF NOT EXISTS file_cochanges (
+  project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+  file_a TEXT NOT NULL,
+  file_b TEXT NOT NULL,
+  weight INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, file_a, file_b)
+);
+CREATE INDEX IF NOT EXISTS idx_file_cochanges_a ON file_cochanges(project_id, file_a, weight DESC);
+CREATE INDEX IF NOT EXISTS idx_file_cochanges_b ON file_cochanges(project_id, file_b, weight DESC);
+`
   }
 ];
 

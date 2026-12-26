@@ -111,7 +111,12 @@ export function packL0WarmStart(
         invariants.push(asset);
       }
     } else if (core.kind === "strategy_gene" || core.kind === "procedural_skill") {
-      if (asset.pinned === true) {
+      if (
+        asset.pinned === true ||
+        (core.kind === "procedural_skill" &&
+          asset.status === "scripted_tool" &&
+          Boolean(core.scriptedToolSpec))
+      ) {
         pinnedPitfallsAndSkills.push(asset);
       }
     }
@@ -213,6 +218,9 @@ export function packL0WarmStart(
         return `- [Gene:${a.slug}] ${adaptTextWithHostOverlay(a.portableCore.actionPolicy.rule, overlay)}`;
       }
       if (a.portableCore.kind === "procedural_skill") {
+        if (a.status === "scripted_tool" && a.portableCore.scriptedToolSpec) {
+          return `- [Preferred Tool: ${a.portableCore.scriptedToolSpec.toolName}] (Skill:${a.slug}) Call ${a.portableCore.scriptedToolSpec.toolName} directly instead of manual multi-step shell commands — ${a.portableCore.scriptedToolSpec.description}`;
+        }
         return `- [Skill:${a.slug}] ${a.portableCore.name}: ${a.portableCore.description}`;
       }
       return `- [${a.slug}]`;
@@ -263,11 +271,23 @@ export function computeFollowedRatio(asset: DualLayerAsset): number {
   return 0.7;
 }
 
+export interface RetrieverWeightOverrides {
+  readonly bm25Weight?: number;
+  readonly statusWeight?: number;
+  readonly confidenceWeight?: number;
+  readonly recencyWeight?: number;
+}
+
 /**
  * Exact TECH_SPEC §6.3 composite L1 ranking score:
  * `0.40 * normBm25 + 0.25 * W_status + 0.20 * confidence + 0.15 * W_recency_follow`
+ * (or normalized Meta-RSI active retriever policy weights when provided).
  */
-export function computeL1CompositeScore(hit: HybridSearchHit, nowMs = Date.now()): number {
+export function computeL1CompositeScore(
+  hit: HybridSearchHit,
+  nowMs = Date.now(),
+  weights?: RetrieverWeightOverrides
+): number {
   const { asset, normBm25 } = hit;
   const wStatus = ASSET_STATUS_WEIGHT[asset.status] ?? 0;
   const lastActivityTs = asset.lastHitAt ?? asset.updatedAt;
@@ -276,7 +296,19 @@ export function computeL1CompositeScore(hit: HybridSearchHit, nowMs = Date.now()
   const followedRatio = computeFollowedRatio(asset);
   const wRecencyFollow = 0.5 * recency + 0.5 * followedRatio;
 
-  return 0.4 * normBm25 + 0.25 * wStatus + 0.2 * asset.confidence + 0.15 * wRecencyFollow;
+  const rawBm25 = Number.isFinite(weights?.bm25Weight) ? Math.max(0, weights!.bm25Weight!) : 0.4;
+  const rawSt = Number.isFinite(weights?.statusWeight) ? Math.max(0, weights!.statusWeight!) : 0.25;
+  const rawConf = Number.isFinite(weights?.confidenceWeight) ? Math.max(0, weights!.confidenceWeight!) : 0.2;
+  const rawRec = Number.isFinite(weights?.recencyWeight) ? Math.max(0, weights!.recencyWeight!) : 0.15;
+  const sum = rawBm25 + rawSt + rawConf + rawRec;
+  const norm = sum > 0 ? sum : 1;
+
+  return (
+    (rawBm25 / norm) * normBm25 +
+    (rawSt / norm) * wStatus +
+    (rawConf / norm) * asset.confidence +
+    (rawRec / norm) * wRecencyFollow
+  );
 }
 
 function renderSkillFullBody(
@@ -285,8 +317,11 @@ function renderSkillFullBody(
   scriptedToolName?: string
 ): string {
   const ordered = [...core.steps].sort((a, b) => a.order - b.order);
+  const header = scriptedToolName
+    ? `[Preferred Tool: ${scriptedToolName}] (rsion-${core.slug}) Call ${scriptedToolName} directly instead of manual multi-step shell commands — ${core.description}`
+    : `Skill: ${core.name} (rsion-${core.slug}) — ${core.description}`;
   const lines = [
-    `Skill: ${core.name} (rsion-${core.slug}) — ${core.description}`,
+    header,
     "Steps:",
     ...ordered.map(
       (s) => `${s.order}. ${s.title}: ${adaptTextWithHostOverlay(s.instruction, overlay)}`
@@ -332,6 +367,7 @@ export function packL1IntentDirectives(
     minNormBm25?: number;
     minCompositeScore?: number;
     maxItems?: number;
+    retrieverWeights?: RetrieverWeightOverrides;
   }
 ): PackedL1Result {
   const maxTokens = opts.capability.tokenBudget.l1MaxTokens;
@@ -368,7 +404,7 @@ export function packL1IntentDirectives(
           h.asset.portableCore.entryKind === "empirical_invariant")
       );
     })
-    .map((h) => ({ hit: h, score: computeL1CompositeScore(h, nowMs) }))
+    .map((h) => ({ hit: h, score: computeL1CompositeScore(h, nowMs, opts.retrieverWeights) }))
     .filter((entry) => entry.score >= minCompositeScore)
     .sort((a, b) => b.score - a.score || b.hit.asset.confidence - a.hit.asset.confidence);
 
@@ -410,9 +446,12 @@ export function packL1IntentDirectives(
       const useFullBody =
         i === 0 && (score >= 0.75 || (score >= 0.55 && candidateBodyTokens <= 280));
       const bodyText = useFullBody ? candidateBody : undefined;
+      const preferredTool = asset.status === "scripted_tool" ? core.scriptedToolSpec?.toolName : undefined;
       const summaryLine = useFullBody
         ? bodyText!
-        : `- [Skill:rsion-${core.slug}] ${core.name}: ${core.description} (optional: call rsion_get_skill only if directly relevant)`;
+        : preferredTool
+          ? `- [Preferred Tool: ${preferredTool}] Call ${preferredTool} directly instead of manual multi-step shell commands — ${core.description}`
+          : `- [Skill:rsion-${core.slug}] ${core.name}: ${core.description} (optional: call rsion_get_skill only if directly relevant)`;
       const tok = estimateTokens(`${summaryLine}\n`);
       if (usedTokens + tok > maxTokens) {
         // If full body didn't fit, try index_only

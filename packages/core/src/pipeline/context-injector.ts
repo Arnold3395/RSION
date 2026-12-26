@@ -94,11 +94,34 @@ export class ContextInjector {
       limit: 30
     });
 
+    const activeRetriever = this.store.getActiveMetaPolicy("retriever");
+    const retrieverWeights = activeRetriever
+      ? {
+          bm25Weight:
+            typeof activeRetriever.config["bm25Weight"] === "number"
+              ? activeRetriever.config["bm25Weight"]
+              : undefined,
+          statusWeight:
+            typeof activeRetriever.config["statusWeight"] === "number"
+              ? activeRetriever.config["statusWeight"]
+              : undefined,
+          confidenceWeight:
+            typeof activeRetriever.config["confidenceWeight"] === "number"
+              ? activeRetriever.config["confidenceWeight"]
+              : undefined,
+          recencyWeight:
+            typeof activeRetriever.config["recencyWeight"] === "number"
+              ? activeRetriever.config["recencyWeight"]
+              : undefined
+        }
+      : undefined;
+
     const packed = packL1IntentDirectives(hits, {
       reqPolicyKey: session.policyKey,
       capability: session.capability,
       alreadyInjectedIds: session.injectedL1AssetIds,
-      dedupPerSession: opts.dedupPerSession
+      dedupPerSession: opts.dedupPerSession,
+      retrieverWeights
     });
 
     if (packed.packedAssets.length > 0) {

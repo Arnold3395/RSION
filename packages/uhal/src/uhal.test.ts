@@ -11,6 +11,7 @@ import {
   MCP_PROXY_L1_CAPABILITY,
   MetaReviewWireSchema,
   PI_L4_CAPABILITY,
+  ParameterGuardRuleSchema,
   PinPatchWireSchema,
   PlaybookDeltaCoreSchema,
   PlaybookDeltaWireSchema,
@@ -485,5 +486,84 @@ describe("@rsion/uhal", () => {
     const id2 = generateId("ep");
     expect(id1).toMatch(/^ep_[a-f0-9]{16}$/);
     expect(id1).not.toBe(id2);
+  });
+
+  it("validates ParameterGuardRuleSchema and Wave 1 P0/P2 RsionConfig reflection defaults", () => {
+    const validRule = ParameterGuardRuleSchema.parse({
+      commandRegex: "scripts/deploy\\.mjs",
+      mustIncludeFlagRegex: "(?:^|\\s)--verify(?:$|\\s)",
+      requiredEnvVar: "DEPLOY_ENV",
+      reason: "Include --verify and DEPLOY_ENV="
+    });
+    expect(validRule.requiredEnvVar).toBe("DEPLOY_ENV");
+
+    expect(() =>
+      ParameterGuardRuleSchema.parse({
+        commandRegex: "deploy",
+        requiredEnvVar: "lowercase_env"
+      })
+    ).toThrow();
+
+    const now = Date.now();
+    const pk = { projectId: "git:github.com/org/pg", authContext: "local_dev" as const, sensitivityTier: "internal" as const };
+    const geneWithDefaults = DualLayerAssetSchema.parse({
+      assetId: "gene-pg-1",
+      projectId: pk.projectId,
+      assetType: "strategy_gene",
+      slug: "pg-test",
+      nicheBucket: "shell:pg",
+      status: "active",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "strategy_gene",
+        title: "Deploy guard",
+        summary: "Require --verify flag on deploy script",
+        triggerCategories: ["shell"],
+        triggerKeywords: ["deploy"],
+        commandOrActionPatterns: ["deploy"],
+        parameterGuards: [validRule],
+        errorSignatures: ["shell:err"],
+        deadEnds: [],
+        actionPolicy: {
+          mode: "block_recommended",
+          rule: "Always pass --verify",
+          verifiedFix: "Pass --verify and DEPLOY_ENV",
+          suggestedCommand: "DEPLOY_ENV=prod node scripts/deploy.mjs --verify"
+        },
+        scopeSignals: ["deploy.mjs"],
+        tokenEstimate: 30,
+        verifiedEvidenceCount: 1,
+        verificationContract: {
+          verifierIds: ["cli_code_git"],
+          expectedSignal: "Deploy verification succeeds"
+        }
+      },
+      confidence: 0.9,
+      createdAt: now,
+      updatedAt: now
+    });
+    expect(
+      geneWithDefaults.portableCore.kind === "strategy_gene" &&
+        geneWithDefaults.portableCore.parameterGuards
+    ).toHaveLength(1);
+
+    expect(() =>
+      DualLayerAssetSchema.parse({
+        ...geneWithDefaults,
+        portableCore: {
+          ...geneWithDefaults.portableCore,
+          parameterGuards: Array.from({ length: 7 }, () => validRule)
+        }
+      })
+    ).toThrow();
+
+    const cfg = RsionConfigSchema.parse({});
+    expect(cfg.reflection.skillDistillMinOccurrences).toBe(2);
+    expect(cfg.reflection.skillDistillTier).toBe("tier1");
+    expect(cfg.reflection.pinPatchTier).toBe("tier1");
+    expect(cfg.reflection.pinPatchMinFailures).toBe(2);
+    expect(cfg.reflection.pinPatchCooldownMs).toBe(60_000);
+    expect(cfg.reflection.metaRsiEveryNEpisodes).toBe(10);
   });
 });

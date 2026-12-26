@@ -249,6 +249,30 @@ export class RsionStore {
     this.episodes.setEpisodeReflectionState(episodeId, state);
   }
 
+  recordWorkflowFingerprint(projectId: string, fingerprint: string, episodeId: string): number {
+    return this.episodes.recordWorkflowFingerprint(projectId, fingerprint, episodeId);
+  }
+
+  getWorkflowFingerprintCount(projectId: string, fingerprint: string): number {
+    return this.episodes.getWorkflowFingerprintCount(projectId, fingerprint);
+  }
+
+  recordFileCochanges(projectId: string, files: readonly string[], weightDelta = 1): void {
+    this.episodes.recordFileCochanges(projectId, files, weightDelta);
+  }
+
+  getCochangeNeighbors(
+    projectId: string,
+    files: readonly string[],
+    limit = 15
+  ): Array<{ file: string; weight: number }> {
+    return this.episodes.getCochangeNeighbors(projectId, files, limit);
+  }
+
+  countCompletedEpisodes(projectId: string): number {
+    return this.episodes.countCompletedEpisodes(projectId);
+  }
+
   // ==================== ASSETS, FTS5, REVISIONS & LINEAGE ====================
 
   upsertAsset(rawAsset: DualLayerAsset, opts: UpsertAssetOptions): UpsertAssetResult {

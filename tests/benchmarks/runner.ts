@@ -11,7 +11,7 @@ import {
 } from "@rsion/adapter-claude";
 import { buildCodexHookCommand } from "@rsion/adapter-codex";
 import { startRsionDaemon, type RsionDaemonHandle } from "@rsion/daemon";
-import { RsionClient } from "@rsion/sdk-ts";
+import { RsionClient, ensureNativeWindowsHookBinary } from "@rsion/sdk-ts";
 import { evaluateSafetyConstitution } from "@rsion/security";
 import {
   RsionConfigSchema,
@@ -47,6 +47,7 @@ export interface TransportMeasurement {
 export interface WindowsHookTransportReport {
   readonly platform: NodeJS.Platform;
   readonly directHttpKeepAlive: TransportMeasurement;
+  readonly nativeWindowsHookSubprocess?: TransportMeasurement;
   readonly curlExeSubprocess: TransportMeasurement;
   readonly nodeHookFastSubprocess: TransportMeasurement;
   readonly powershellCurlWrapper: TransportMeasurement;
@@ -296,9 +297,36 @@ async function measureHookTransports(params: {
     });
   }
 
+  // 5. Native Windows compiled rsion-hook.exe subprocess (when on win32 & csc.exe available)
+  let nativeWindowsHookSubprocess: TransportMeasurement | undefined;
+  if (process.platform === "win32") {
+    const compiled = ensureNativeWindowsHookBinary(rsionHome, "win32");
+    if (compiled.available && compiled.exePath) {
+      await runChildWithStdin(compiled.exePath, ["claude", "PreToolUse"], hookPayload, {
+        env: { ...process.env, RSION_HOME: rsionHome, RSION_HOOK_TIMEOUT_MS: "2000" },
+        timeoutMs: 5000
+      });
+      nativeWindowsHookSubprocess = await measureSubprocessSamplesAsync(12, async () => {
+        const child = await runChildWithStdin(
+          compiled.exePath!,
+          ["claude", "PreToolUse"],
+          hookPayload,
+          {
+            env: { ...process.env, RSION_HOME: rsionHome, RSION_HOOK_TIMEOUT_MS: "2000" },
+            timeoutMs: 5000
+          }
+        );
+        return { ok: child.status === 0, ms: child.ms };
+      });
+    } else {
+      nativeWindowsHookSubprocess = { available: false, exitZeroRate: 0 };
+    }
+  }
+
   return {
     platform: process.platform,
     directHttpKeepAlive,
+    ...(nativeWindowsHookSubprocess ? { nativeWindowsHookSubprocess } : {}),
     curlExeSubprocess,
     nodeHookFastSubprocess,
     powershellCurlWrapper
@@ -975,6 +1003,11 @@ export function formatAt18Report(report: At18BenchmarkReport): string {
     `Daemon Server-Side Fast Path SLA (${s.count} calls, failOpen=${m.failOpenCount}): P50=${s.p50}ms, P95=${s.p95}ms (<30ms), P99=${s.p99}ms (<50ms), max=${s.max}ms`,
     `Hook Transport Measurements (${t.platform} — separate from server SLA):`,
     `  - Direct Keep-Alive HTTP: P50=${t.directHttpKeepAlive.stats?.p50 ?? "n/a"}ms, P95=${t.directHttpKeepAlive.stats?.p95 ?? "n/a"}ms`,
+    ...(t.nativeWindowsHookSubprocess
+      ? [
+          `  - rsion-hook.exe native:  avail=${t.nativeWindowsHookSubprocess.available}, exit0=${t.nativeWindowsHookSubprocess.exitZeroRate * 100}%, P50=${t.nativeWindowsHookSubprocess.stats?.p50 ?? "n/a"}ms, P95=${t.nativeWindowsHookSubprocess.stats?.p95 ?? "n/a"}ms`
+        ]
+      : []),
     `  - curl.exe subprocess:    avail=${t.curlExeSubprocess.available}, exit0=${t.curlExeSubprocess.exitZeroRate * 100}%, P50=${t.curlExeSubprocess.stats?.p50 ?? "n/a"}ms, P95=${t.curlExeSubprocess.stats?.p95 ?? "n/a"}ms`,
     `  - node hook-fast.js:      avail=${t.nodeHookFastSubprocess.available}, exit0=${t.nodeHookFastSubprocess.exitZeroRate * 100}%, P50=${t.nodeHookFastSubprocess.stats?.p50 ?? "n/a"}ms, P95=${t.nodeHookFastSubprocess.stats?.p95 ?? "n/a"}ms`,
     `  - PowerShell 5.1 wrapper: avail=${t.powershellCurlWrapper.available}, exit0=${t.powershellCurlWrapper.exitZeroRate * 100}%, P50=${t.powershellCurlWrapper.stats?.p50 ?? "n/a"}ms, P95=${t.powershellCurlWrapper.stats?.p95 ?? "n/a"}ms`

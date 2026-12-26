@@ -25,10 +25,16 @@ import {
   type PolicyKey,
   type ReflectionPlanWire,
   type ScriptedToolSpec,
-  type SkillWire
+  type SkillWire,
+  type ParameterGuardRule
 } from "@rsion/uhal";
 import { extractStructuredErrorCodes } from "@rsion/storage";
 import type { EpisodeBundle } from "@rsion/verifiers";
+import {
+  synthesizeParameterGuardsFromRecovery,
+  synthesizeScriptedToolFromEpisode
+} from "./command-diff.js";
+import { executeObservationFilterReplay } from "./filter-eval.js";
 import type { FrictionAnalysis } from "./friction.js";
 
 const ERROR_SIGNAL_RE = /\b(?:ERROR|FAIL(?:ED|URE)?|Exception|FATAL|ERR_)\b/i;
@@ -504,8 +510,26 @@ function materializeGeneFromWire(params: {
   const safePatterns = w.commandOrActionPatterns.filter(
     (p) => p.trim().length > 0 && validateSafeRegex(p).safe
   );
+  const failedCmd = chain ? extractFailedCommand(chain.failedAction) : undefined;
+  const recoveredCmd = chain?.recoveredAction ? extractCommandParam(chain.recoveredAction) : undefined;
+  const parameterGuards: ParameterGuardRule[] =
+    chain?.failedAction.actionCategory === "shell" && failedCmd && recoveredCmd
+      ? synthesizeParameterGuardsFromRecovery(failedCmd, recoveredCmd)
+      : [];
+  const filteredSafePatterns =
+    parameterGuards.length > 0 && recoveredCmd
+      ? safePatterns.filter((p) => {
+          try {
+            return !new RegExp(p, "i").test(recoveredCmd);
+          } catch {
+            return false;
+          }
+        })
+      : safePatterns;
   const preserveBlockRecommended =
-    w.actionMode === "block_recommended" && w.confidence >= 0.85 && safePatterns.length > 0;
+    w.confidence >= 0.85 &&
+    ((w.actionMode === "block_recommended" && filteredSafePatterns.length > 0) ||
+      parameterGuards.length > 0);
 
   const verifiedIds = outcomes
     .filter((o) => o.outcome === "verified_pass")
@@ -541,7 +565,8 @@ function materializeGeneFromWire(params: {
       summary: w.summary,
       triggerCategories: w.triggerCategories,
       triggerKeywords: w.triggerKeywords,
-      commandOrActionPatterns: safePatterns,
+      commandOrActionPatterns: filteredSafePatterns,
+      parameterGuards,
       errorSignatures: mergedErrorSigs,
       failureHistory: mergedErrorSigs.slice(0, 3).map((sig) => ({
         errorSignature: sig,
@@ -643,6 +668,25 @@ function materializePlaybookFromWire(params: {
   return candidates;
 }
 
+function buildSafeFallbackPipeline(sampleText: string): FilterOperation[] {
+  const preview = analyzeNoisyLogSample(sampleText);
+  const pipeline: FilterOperation[] = [
+    { op: "strip_ansi" },
+    { op: "dedupe_consecutive_lines", maxRepeat: 2 }
+  ];
+  if (preview.prefixPattern && preview.prefixSafe) {
+    pipeline.push({ op: "drop_lines_matching", pattern: preview.prefixPattern });
+  } else if (preview.hasErrors) {
+    pipeline.push({
+      op: "keep_lines_matching",
+      pattern: "\\b(?:ERROR|FAIL|Exception)\\b",
+      contextLines: 2
+    });
+  }
+  pipeline.push({ op: "keep_head_tail_lines", head: 15, tail: 20 });
+  return pipeline;
+}
+
 function materializeFilterFromWire(params: {
   wire: FilterPluginWire;
   episode: EpisodeBundle;
@@ -654,8 +698,64 @@ function materializeFilterFromWire(params: {
 }): DualLayerAsset {
   const sanitized = sanitizeFilterPluginWire(params.wire);
   const now = Date.now();
-  const noisy = params.analysis.noisyObservations[0];
+  const noisyObsList = params.analysis.noisyObservations;
+  const noisy = noisyObsList[0];
   const verifiedPassCount = params.outcomes.filter((o) => o.outcome === "verified_pass").length;
+
+  let canonicalActionRegex = sanitized.canonicalActionRegex ?? undefined;
+  let contentSignatureRegex = sanitized.contentSignatureRegex ?? undefined;
+  let pipeline: FilterOperation[] = mapFilterWireOps(sanitized.filterPipeline);
+
+  // Real-sample replay self-check & deterministic repair on episode noisy observations
+  if (noisyObsList.length > 0) {
+    if (canonicalActionRegex) {
+      try {
+        const re = new RegExp(canonicalActionRegex, "im");
+        const anyMatched = noisyObsList.some((obs) => {
+          const cmd = extractCommandParam(obs.action) ?? "";
+          const target = cmd ? `${obs.action.canonicalAction} ${cmd}` : obs.action.canonicalAction;
+          return re.test(target) || (cmd.length > 0 && re.test(cmd)) || re.test(obs.action.canonicalAction);
+        });
+        if (!anyMatched) canonicalActionRegex = undefined;
+      } catch {
+        canonicalActionRegex = undefined;
+      }
+    }
+
+    if (contentSignatureRegex) {
+      try {
+        const re = new RegExp(contentSignatureRegex, "im");
+        const anyMatched = noisyObsList.some((obs) => re.test(obs.observation.outputSnippetRedacted));
+        if (!anyMatched) {
+          const preview = analyzeNoisyLogSample(noisy!.observation.outputSnippetRedacted);
+          contentSignatureRegex =
+            preview.prefixPattern && preview.prefixSafe ? preview.prefixPattern : undefined;
+        }
+      } catch {
+        contentSignatureRegex = undefined;
+      }
+    }
+
+    let maxScaledSaved = 0;
+    let strippedErrors = false;
+    for (const obs of noisyObsList) {
+      const snippet = obs.observation.outputSnippetRedacted;
+      const rawSnippetTok = Math.max(1, estimateTokens(snippet));
+      const res = executeObservationFilterReplay(snippet, pipeline, { maxDurationMs: 15 });
+      if (ERROR_SIGNAL_RE.test(snippet) && !ERROR_SIGNAL_RE.test(res.transformedOutput)) {
+        strippedErrors = true;
+      }
+      const scaled =
+        obs.observation.rawTokenCount > rawSnippetTok
+          ? Math.round(res.tokensSaved * (obs.observation.rawTokenCount / rawSnippetTok))
+          : res.tokensSaved;
+      maxScaledSaved = Math.max(maxScaledSaved, res.tokensSaved >= 30 ? scaled : res.tokensSaved);
+    }
+
+    if (strippedErrors || maxScaledSaved < 100) {
+      pipeline = buildSafeFallbackPipeline(noisy!.observation.outputSnippetRedacted);
+    }
+  }
 
   return DualLayerAssetSchema.parse({
     assetId: generateId("plug"),
@@ -673,11 +773,11 @@ function materializeFilterFromWire(params: {
       description: sanitized.description,
       targetActionCategories: sanitized.targetActionCategories,
       matchRule: {
-        canonicalActionRegex: sanitized.canonicalActionRegex ?? undefined,
+        canonicalActionRegex,
         minOutputTokens: sanitized.minOutputTokens ?? 600,
-        contentSignatureRegex: sanitized.contentSignatureRegex ?? undefined
+        contentSignatureRegex
       },
-      filterPipeline: mapFilterWireOps(sanitized.filterPipeline),
+      filterPipeline: pipeline,
       avgTokensSaved: noisy ? Math.floor(noisy.observation.rawTokenCount * 0.6) : 500,
       falsePositiveCount: 0
     },
@@ -707,22 +807,7 @@ export function buildFallbackObservationFilter(params: {
   const noisy = params.analysis.noisyObservations[0];
   if (!noisy) return undefined;
 
-  const preview = analyzeNoisyLogSample(noisy.observation.outputSnippetRedacted);
-  const pipeline: FilterOperation[] = [
-    { op: "strip_ansi" },
-    { op: "dedupe_consecutive_lines", maxRepeat: 2 }
-  ];
-
-  if (preview.prefixPattern && preview.prefixSafe) {
-    pipeline.push({ op: "drop_lines_matching", pattern: preview.prefixPattern });
-  } else if (preview.hasErrors) {
-    pipeline.push({
-      op: "keep_lines_matching",
-      pattern: "\\b(?:ERROR|FAIL|Exception)\\b",
-      contextLines: 2
-    });
-  }
-  pipeline.push({ op: "keep_head_tail_lines", head: 15, tail: 20 });
+  const pipeline = buildSafeFallbackPipeline(noisy.observation.outputSnippetRedacted);
 
   const now = Date.now();
   const category = noisy.action.actionCategory;
@@ -905,7 +990,7 @@ export async function planEpisodeReflection(params: {
     "1) strategy_gene.commandOrActionPatterns MUST be concise, unanchored ReDoS-safe regexes matching ONLY the failing command/flag anti-pattern from <failed_command> while clearly distinguishing it from the verified fix (NEVER overly rigid full-line '^...$' patterns and NEVER positive workflow steps like 'Create src/handlers/<op>.mjs'); set actionMode='block_recommended' only for high-confidence (>=0.85) failing patterns. " +
     "2) playbookEntries statements MUST be <= 180 chars and strictly non-duplicate deltas vs <existing_playbooks>. Whenever <user_correction> contains permanent user/team preferences (code headers, exports, reply formatting), emit dedicated playbookEntries with entryKind='user_preference' preserving every exact literal string verbatim. NEVER store ephemeral per-task identifiers (Docker container IDs, single GitHub issue/PR/ticket IDs) or one-off harness instructions as user_preference. On verified multi-step codebase tasks (even with zero errors), emit <= 1 concise empirical_invariant (section='architecture' or 'domain_rules' or 'commands') capturing a non-obvious reusable repo invariant: exact subsystem source file path -> class/function responsibility & matching test file/command (skip if trivial or already in <existing_playbooks>). " +
     "3) filterPlugin (only when <need_filter>true</need_filter>) must use <= 5 safe regexes, preserve ERROR/FAIL/Exception signals, match the noisy log prefix in contentSignatureRegex (e.g. '\\[TRACE\\]'), and either set canonicalActionRegex=null when contentSignatureRegex is specific OR use an unanchored noisy subcommand substring (e.g. 'diagnose', NEVER '^...$' and NEVER incidental commands like 'ls' or 'cd'). " +
-    "4) Set skillAction='pin_patch' if <has_coverage_failure>true</has_coverage_failure>. Pick skillAction='create' or 'update_existing' ONLY when <need_skill>true</need_skill> (or when replacing a suspect skill in <existing_skills>) for a reusable >=5-step non-trivial workflow; when <need_skill>false</need_skill> or <existing_skills> already covers the subsystem cleanly, ALWAYS set skillAction='none'.";
+    "4) Set skillAction='pin_patch' if <has_coverage_failure>true</has_coverage_failure>. Pick skillAction='create' or 'update_existing' ONLY when <need_skill>true</need_skill> (or when replacing a suspect skill in <existing_skills>) for a multi-task reusable workflow (build, scaffold, deploy, test harness — NEVER for one-off single-issue bugfixes); when <need_skill>false</need_skill> or <existing_skills> already covers the subsystem cleanly, ALWAYS set skillAction='none'.";
 
   const invoke = await params.router.tryInvokeStructured({
     tier: "tier1",
@@ -1101,6 +1186,7 @@ export async function distillContrastiveSkill(params: {
   existingSkills?: readonly { slug: string; name: string; description: string }[];
   targetSkillSlug?: string;
   allowedScriptedToolBinaries?: readonly string[];
+  tier?: "tier1" | "tier2";
 }): Promise<DistillResult> {
   const existingSkillsTag =
     params.existingSkills && params.existingSkills.length > 0
@@ -1132,7 +1218,7 @@ export async function distillContrastiveSkill(params: {
       : "");
 
   const invoke = await params.router.tryInvokeStructured({
-    tier: "tier2",
+    tier: params.tier ?? "tier1",
     operation: "distill_skill",
     projectId: params.episode.projectId,
     episodeId: params.episode.episodeId,
@@ -1153,11 +1239,18 @@ export async function distillContrastiveSkill(params: {
   const w: SkillWire = invoke.result.data;
   const now = Date.now();
   const verifiedPassCount = params.outcomes.filter((o) => o.outcome === "verified_pass").length;
-  const validatedScriptedTool = buildScriptedToolSpecFromWire(
-    w.scriptedTool,
-    params.allowedScriptedToolBinaries,
-    params.episode.scope.workspaceRoot
-  );
+  const validatedScriptedTool = w.scriptedTool
+    ? buildScriptedToolSpecFromWire(
+        w.scriptedTool,
+        params.allowedScriptedToolBinaries,
+        params.episode.scope.workspaceRoot
+      )
+    : synthesizeScriptedToolFromEpisode(
+        params.episode,
+        w.slug,
+        params.allowedScriptedToolBinaries,
+        params.episode.scope.workspaceRoot
+      );
 
   const asset = DualLayerAssetSchema.parse({
     assetId: generateId("skill"),

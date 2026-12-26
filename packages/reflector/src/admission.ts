@@ -20,8 +20,10 @@ import {
   type CanonicalEvent,
   type DualLayerAsset,
   type ExternalOutcomeEvent,
+  type ParameterGuardRule,
   type PolicyKey
 } from "@rsion/uhal";
+import { evaluateParameterGuards } from "./command-diff.js";
 import { executeObservationFilterReplay } from "./filter-eval.js";
 
 export interface AdmissionOptions {
@@ -65,7 +67,10 @@ function collectOverfitCheckStrings(asset: DualLayerAsset): string[] {
         c.actionPolicy.rule,
         c.actionPolicy.verifiedFix,
         c.actionPolicy.suggestedCommand ?? "",
-        ...c.commandOrActionPatterns
+        ...c.commandOrActionPatterns,
+        ...(c.parameterGuards ?? []).map((pg) =>
+          [pg.commandRegex, pg.mustIncludeFlagRegex ?? "", pg.forbidFlagRegex ?? "", pg.requiredEnvVar ?? ""].join(" ")
+        )
       ];
     case "procedural_skill":
       return [
@@ -171,20 +176,61 @@ export function collectPassingOkActions(
   return out;
 }
 
+const ANTI_VERIFICATION_RULE_RE =
+  /\b(?:never|do\s+not|don't|avoid|forbid|prohibit)\s+(?:edit(?:ing)?|modify(?:ing)?|touch(?:ing)?|chang(?:e|ing)|updat(?:e|ing))\s+(?:the\s+)?(?:tests?|testing\/|tests\/|test\s+files?|specs?)\b|\bno[-_ ]testing[-_ ]edits\b/i;
+const OFF_DOMAIN_WEB_SEARCH_RE =
+  /\b(?:web[-_ ]?search|search_web|blocked[-_ ]source[-_ ]hosts?|direct\s+http)\b/i;
+const LOCAL_CODE_ANCHOR_RE =
+  /\.(?:py|tsx?|jsx?|mjs|cjs|rs|go|toml|yaml)\b|\b(?:pytest|vitest|npm|pnpm|node|cargo|go\s+test|git)\b/i;
+const SINGLE_ISSUE_ID_RE =
+  /(?:^|\s)#[1-9]\d{2,}\b|\b(?:pytest|django|xarray|sympy|sphinx|matplotlib|scikit-learn|astropy)-[1-9]\d{2,}\b/i;
+const RUNNABLE_SKILL_CMD_RE =
+  /\b(?:node|pnpm|npm|yarn|vitest|jest|pytest|python|cargo|go|docker|make|tsc)\b/i;
+
 export function doesGenePatternMatchOkActions(
   patterns: readonly string[],
   triggerCategories: readonly AgentActionEvent["actionCategory"][],
-  okActions: readonly PassingOkActionInfo[]
+  okActions: readonly PassingOkActionInfo[],
+  parameterGuards: readonly ParameterGuardRule[] = []
 ): boolean {
-  if (patterns.length === 0 || okActions.length === 0) return false;
+  if ((patterns.length === 0 && parameterGuards.length === 0) || okActions.length === 0) {
+    return false;
+  }
   const triggerCats = new Set(triggerCategories);
   const relevant = okActions.filter(
     (a) => triggerCats.size === 0 || triggerCats.has(a.category)
   );
   if (relevant.length === 0) return false;
+  const ownedByParamGuard = new WeakSet<PassingOkActionInfo>();
+  if (parameterGuards.length > 0) {
+    const pgCmdRegexes = parameterGuards
+      .map((pg) => {
+        if (!validateSafeRegex(pg.commandRegex).safe) return undefined;
+        try {
+          return new RegExp(pg.commandRegex, "i");
+        } catch {
+          return undefined;
+        }
+      })
+      .filter((r): r is RegExp => Boolean(r));
+    for (const a of relevant) {
+      const target = a.rawCommandText.length > 0 ? a.rawCommandText : a.inspectText;
+      const owns = pgCmdRegexes.some((re) => re.test(target) || re.test(a.inspectText));
+      if (owns) {
+        ownedByParamGuard.add(a);
+        if (
+          evaluateParameterGuards(parameterGuards, target) ||
+          evaluateParameterGuards(parameterGuards, a.inspectText)
+        ) {
+          return true;
+        }
+      }
+    }
+  }
   for (const pat of patterns) {
     if (!pat.trim()) continue;
     for (const a of relevant) {
+      if (ownedByParamGuard.has(a)) continue;
       if (
         matchesGenePattern(pat, a.canonicalAction) ||
         (a.rawCommandText.length > 0 && matchesGenePattern(pat, a.rawCommandText)) ||
@@ -203,16 +249,18 @@ export function hasGenePatternMatchingOkActionInProject(
   patterns: readonly string[],
   triggerCategories: readonly AgentActionEvent["actionCategory"][],
   extraEvents?: readonly CanonicalEvent[],
-  limit = 10
+  limit = 10,
+  parameterGuards: readonly ParameterGuardRule[] = []
 ): boolean {
-  if (patterns.length === 0) return false;
+  if (patterns.length === 0 && parameterGuards.length === 0) return false;
   if (
     extraEvents &&
     extraEvents.length > 0 &&
     doesGenePatternMatchOkActions(
       patterns,
       triggerCategories,
-      collectPassingOkActions(extraEvents)
+      collectPassingOkActions(extraEvents),
+      parameterGuards
     )
   ) {
     return true;
@@ -224,7 +272,8 @@ export function hasGenePatternMatchingOkActionInProject(
       doesGenePatternMatchOkActions(
         patterns,
         triggerCategories,
-        collectPassingOkActions(evs)
+        collectPassingOkActions(evs),
+        parameterGuards
       )
     ) {
       return true;
@@ -269,6 +318,7 @@ function scoreAssetOnReplay(
   let matched = 0;
 
   let noisyPluginEpisodes = 0;
+  let hasAnyNoisyObsInReplay = false;
   let maxFilterTokensSaved = 0;
   let filterStrippedErrors = false;
 
@@ -332,16 +382,18 @@ function scoreAssetOnReplay(
         score += passed ? 1.0 : 0.4;
       }
 
-      // Check ALL commandOrActionPatterns against clean 0-error passing episodes, AND
+      // Check ALL commandOrActionPatterns and parameterGuards against clean 0-error passing episodes, AND
       // for `block_recommended`, check ANY `status === "ok"` passing AgentAction in a passing episode
       const isCleanPassing = passed && errSigs.size === 0 && !hasAnyObsError;
-      if (passed && c.commandOrActionPatterns.length > 0) {
+      const paramGuards = c.parameterGuards ?? [];
+      if (passed && (c.commandOrActionPatterns.length > 0 || paramGuards.length > 0)) {
         const triggeredFalseBlock =
           c.actionPolicy.mode === "block_recommended" &&
           doesGenePatternMatchOkActions(
             c.commandOrActionPatterns,
             c.triggerCategories,
-            collectPassingOkActions(ep.events)
+            collectPassingOkActions(ep.events),
+            paramGuards
           );
 
         let triggeredOnClean = false;
@@ -355,6 +407,11 @@ function scoreAssetOnReplay(
             if (relevantTexts.some((t) => matchesGenePattern(pat, t))) {
               triggeredOnClean = true;
               break;
+            }
+          }
+          if (!triggeredOnClean && paramGuards.length > 0) {
+            if (relevantTexts.some((t) => evaluateParameterGuards(paramGuards, t))) {
+              triggeredOnClean = true;
             }
           }
         }
@@ -402,6 +459,9 @@ function scoreAssetOnReplay(
         }
 
         for (const obs of observations) {
+          if (obs.rawTokenCount >= minTokens) {
+            hasAnyNoisyObsInReplay = true;
+          }
           if (obs.rawTokenCount < minTokens && estimateTokens(obs.text) < 150) {
             continue;
           }
@@ -466,11 +526,14 @@ function scoreAssetOnReplay(
 
   if (
     asset.portableCore.kind === "runtime_plugin" &&
-    asset.portableCore.pluginKind === "observation_filter" &&
-    noisyPluginEpisodes > 0 &&
-    (filterStrippedErrors || maxFilterTokensSaved < 100)
+    asset.portableCore.pluginKind === "observation_filter"
   ) {
-    if (!filterStrippedErrors) {
+    if (noisyPluginEpisodes > 0 && (filterStrippedErrors || maxFilterTokensSaved < 100)) {
+      if (!filterStrippedErrors) {
+        regressions++;
+        score -= 1.0;
+      }
+    } else if (hasAnyNoisyObsInReplay && noisyPluginEpisodes === 0) {
       regressions++;
       score -= 1.0;
     }
@@ -581,6 +644,19 @@ export function evaluateAdmissionGates(
         );
       }
     }
+    for (const pg of candidate.portableCore.parameterGuards ?? []) {
+      for (const reField of [pg.commandRegex, pg.mustIncludeFlagRegex, pg.forbidFlagRegex]) {
+        if (!reField) continue;
+        const reCheck = validateSafeRegex(reField);
+        if (!reCheck.safe) {
+          return reject(
+            PRD_ADMISSION_GATES.SAFETY_CONSTITUTION,
+            "GATE2_UNSAFE_REGEX",
+            `Unsafe regex in strategy_gene parameterGuard '${reField}': ${reCheck.reason}`
+          );
+        }
+      }
+    }
   } else if (candidate.portableCore.kind === "runtime_plugin") {
     const pluginCheck = validateRuntimePluginSafety(candidate.portableCore);
     if (!pluginCheck.valid) {
@@ -688,7 +764,8 @@ export function evaluateAdmissionGates(
     );
   }
 
-  for (const text of collectOverfitCheckStrings(candidate)) {
+  const overfitStrings = collectOverfitCheckStrings(candidate);
+  for (const text of overfitStrings) {
     for (const pat of EPHEMERAL_OVERFIT_PATTERNS) {
       const m = pat.exec(text);
       if (m) {
@@ -699,6 +776,38 @@ export function evaluateAdmissionGates(
         );
       }
     }
+  }
+
+  const combinedText = `${candidate.slug} ${overfitStrings.join("\n")}`;
+  if (ANTI_VERIFICATION_RULE_RE.test(combinedText)) {
+    return reject(
+      PRD_ADMISSION_GATES.RRSI_BUDGET,
+      "GATE4_ANTI_VERIFICATION_RULE",
+      "Candidate forbids modifying or updating tests during verification"
+    );
+  }
+  const projectRecord = store.getProject(candidate.projectId);
+  if (
+    (projectRecord?.resolverType === "git_repo" || projectRecord?.resolverType === "workspace_dir") &&
+    OFF_DOMAIN_WEB_SEARCH_RE.test(combinedText) &&
+    !LOCAL_CODE_ANCHOR_RE.test(combinedText)
+  ) {
+    return reject(
+      PRD_ADMISSION_GATES.RRSI_BUDGET,
+      "GATE4_OFF_DOMAIN_NOISE",
+      "Candidate captures off-domain web-search boilerplate unrelated to repository code"
+    );
+  }
+  if (
+    candidate.portableCore.kind === "procedural_skill" &&
+    SINGLE_ISSUE_ID_RE.test(combinedText) &&
+    !RUNNABLE_SKILL_CMD_RE.test(combinedText.replace(new RegExp(SINGLE_ISSUE_ID_RE.source, "gi"), " "))
+  ) {
+    return reject(
+      PRD_ADMISSION_GATES.RRSI_BUDGET,
+      "GATE4_SINGLE_ISSUE_OVERFIT",
+      "Single-issue procedural_skill cites issue IDs without reusable runnable commands"
+    );
   }
   verdicts.push({
     gate: PRD_ADMISSION_GATES.RRSI_BUDGET,

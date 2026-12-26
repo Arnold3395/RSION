@@ -14,6 +14,7 @@ import {
 } from "@rsion/uhal";
 import {
   FastPathEngine,
+  computeL1CompositeScore,
   executeObservationFilterPipeline,
   matchesSkillHint,
   packL0WarmStart,
@@ -2223,5 +2224,265 @@ describe("@rsion/core — FastPathEngine", () => {
     expect(packed.directive?.content.indexOf("Run pytest -q")).toBeLessThan(
       packed.directive?.content.indexOf("src/_pytest/") ?? Number.MAX_SAFE_INTEGER
     );
+  });
+
+  it("blocks missing CLI flags and env vars via ParameterGuard in Fast-Path onPreAction while allowing compliant commands", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rsion-core-pg-"));
+    tempDirs.push(dir);
+    const store = RsionStore.open(path.join(dir, "rsion.db"), { role: "fastpath", rsionHome: dir });
+    openStores.push(store);
+    const config = RsionConfigSchema.parse({});
+    const projectId = "git:github.com/org/param-guard";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+    store.upsertProject({ projectId, resolverType: "git_repo" });
+
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "gene-deploy-pg",
+        projectId,
+        assetType: "strategy_gene",
+        slug: "deploy-strict-env-guard",
+        nicheBucket: "shell:deploy",
+        status: "active",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "strategy_gene",
+          title: "Deploy script requires --verify and DEPLOY_ENV",
+          summary: "Requires DEPLOY_ENV=... and --verify flag on scripts/deploy.mjs",
+          triggerCategories: ["shell"],
+          triggerKeywords: ["deploy.mjs", "scripts"],
+          commandOrActionPatterns: ["scripts/deploy\\.mjs"],
+          parameterGuards: [
+            {
+              commandRegex: "scripts/deploy\\.mjs",
+              mustIncludeFlagRegex: "(?:^|\\s)--verify(?:$|\\s)",
+              requiredEnvVar: "DEPLOY_ENV",
+              reason: "Include --verify and set DEPLOY_ENV="
+            }
+          ],
+          errorSignatures: ["shell:deploy_err"],
+          deadEnds: ["node scripts/deploy.mjs"],
+          actionPolicy: {
+            mode: "block_recommended",
+            rule: "Always set DEPLOY_ENV and pass --verify",
+            verifiedFix: "DEPLOY_ENV=prod node scripts/deploy.mjs --verify",
+            suggestedCommand: "DEPLOY_ENV=prod node scripts/deploy.mjs --verify"
+          },
+          scopeSignals: ["scripts/deploy.mjs"],
+          tokenEstimate: 30,
+          verifiedEvidenceCount: 1,
+          verificationContract: {
+            verifierIds: ["cli_code_git"],
+            expectedSignal: "Deploy succeeds cleanly"
+          }
+        },
+        confidence: 0.91,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_pg" }
+    );
+
+    const engine = new FastPathEngine({ store, config });
+    openEngines.push(engine);
+    engine.onSessionStart({
+      sessionId: "sess-pg-1",
+      capability: CLAUDE_L3_CAPABILITY,
+      scopeInput: { explicitProjectId: projectId },
+      policyKey: pk
+    });
+
+    // Missing both env and --verify -> blocked by active ParameterGuard!
+    const blockedNoFlag = await engine.onPreAction({
+      sessionId: "sess-pg-1",
+      turnId: "t-1",
+      actionId: "a-1",
+      actionCategory: "shell",
+      hostToolName: "Bash",
+      params: { command: "node scripts/deploy.mjs" }
+    });
+    expect(blockedNoFlag.decision).toBe("block");
+    expect(blockedNoFlag.guard?.assetId).toBe("gene-deploy-pg");
+
+    // Has --verify, still missing DEPLOY_ENV -> blocked!
+    const blockedNoEnv = await engine.onPreAction({
+      sessionId: "sess-pg-1",
+      turnId: "t-2",
+      actionId: "a-2",
+      actionCategory: "shell",
+      hostToolName: "Bash",
+      params: { command: "node scripts/deploy.mjs --verify" }
+    });
+    expect(blockedNoEnv.decision).toBe("block");
+
+    // Compliant command -> allowed!
+    const allowed = await engine.onPreAction({
+      sessionId: "sess-pg-1",
+      turnId: "t-3",
+      actionId: "a-3",
+      actionCategory: "shell",
+      hostToolName: "Bash",
+      params: { command: "DEPLOY_ENV=staging node scripts/deploy.mjs --verify" }
+    });
+    expect(allowed.decision).toBe("allow");
+  });
+
+  it("surfaces ScriptedTool as [Preferred Tool: ...] in L0/L1 while preserving slug, and applies active retriever MetaPolicy weights", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rsion-core-meta-"));
+    tempDirs.push(dir);
+    const store = RsionStore.open(path.join(dir, "rsion.db"), { role: "fastpath", rsionHome: dir });
+    openStores.push(store);
+    const config = RsionConfigSchema.parse({});
+    const projectId = "git:github.com/org/meta-retriever";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+    store.upsertProject({ projectId, resolverType: "git_repo" });
+
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "sk-pref-tool",
+        projectId,
+        assetType: "procedural_skill",
+        slug: "verify-ci-flow",
+        nicheBucket: "skill:ci",
+        status: "scripted_tool",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "procedural_skill",
+          name: "Verify CI Flow",
+          slug: "verify-ci-flow",
+          description: "Run full CI validation cleanly",
+          whenToUse: ["When verifying CI status"],
+          steps: [
+            { stepId: "step_1", order: 1, title: "Run tests", instruction: "Run pnpm test", matchHints: ["pnpm"], required: true },
+            { stepId: "step_2", order: 2, title: "Check build", instruction: "Verify exit 0", matchHints: ["build"], required: true }
+          ],
+          verificationChecklist: ["pnpm test passes"],
+          scriptedToolSpec: {
+            toolName: "rsion_tool_verify_ci",
+            description: "One-shot CI verification command",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+            runnerType: "argv_command",
+            argvTemplate: ["pnpm", "test"],
+            timeoutMs: 15000
+          },
+          coverageStats: { totalRuns: 3, stepMetrics: {} }
+        },
+        confidence: 0.96,
+        pinned: true,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_scripted_tool" }
+    );
+
+    store.upsertAsset(
+      DualLayerAssetSchema.parse({
+        assetId: "sk-pref-tool-l1",
+        projectId,
+        assetType: "procedural_skill",
+        slug: "verify-l1-flow",
+        nicheBucket: "skill:ci_l1",
+        status: "scripted_tool",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "procedural_skill",
+          name: "Verify L1 CI Flow",
+          slug: "verify-l1-flow",
+          description: "Run L1 CI validation cleanly",
+          whenToUse: ["When verifying CI flow status"],
+          steps: [
+            { stepId: "step_1", order: 1, title: "Run tests", instruction: "Run pnpm test", matchHints: ["pnpm"], required: true },
+            { stepId: "step_2", order: 2, title: "Check build", instruction: "Verify exit 0", matchHints: ["build"], required: true }
+          ],
+          verificationChecklist: ["pnpm test passes"],
+          scriptedToolSpec: {
+            toolName: "rsion_tool_verify_l1",
+            description: "One-shot L1 CI verification command",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+            runnerType: "argv_command",
+            argvTemplate: ["pnpm", "test"],
+            timeoutMs: 15000
+          },
+          coverageStats: { totalRuns: 3, stepMetrics: {} }
+        },
+        confidence: 0.96,
+        pinned: false,
+        createdAt: now,
+        updatedAt: now
+      }),
+      { changeReason: "seed_scripted_tool_l1" }
+    );
+
+    const engine = new FastPathEngine({ store, config });
+    openEngines.push(engine);
+    const start = engine.onSessionStart({
+      sessionId: "sess-meta-1",
+      capability: PI_L4_CAPABILITY,
+      scopeInput: { explicitProjectId: projectId },
+      policyKey: pk
+    });
+    expect(start.warmStart?.content).toContain("[Preferred Tool: rsion_tool_verify_ci]");
+    expect(start.warmStart?.content).toContain("verify-ci-flow");
+
+    const promptRes = engine.onUserIntent({
+      sessionId: "sess-meta-1",
+      turnId: "t-1",
+      text: "Please verify CI flow status"
+    });
+    const fullCtx = promptRes.directives.map((d) => (d.kind === "SkillDispatch" ? d.body ?? "" : "")).join("\n");
+    expect(fullCtx).toContain("[Preferred Tool: rsion_tool_verify_l1]");
+    expect(fullCtx).toContain("(rsion-verify-l1-flow)");
+
+    // Active retriever MetaPolicy overrides computeL1CompositeScore weighting cleanly
+    store.upsertMetaPolicy({
+      policyId: "mp-ret-test",
+      component: "retriever",
+      version: 2,
+      status: "active",
+      config: { bm25Weight: 0.85, statusWeight: 0.05, confidenceWeight: 0.05, recencyWeight: 0.05 },
+      evalSummary: {},
+      improverGain: 0.06,
+      createdAt: now
+    });
+    const activePolicy = store.getActiveMetaPolicy("retriever");
+    expect(activePolicy?.config["bm25Weight"]).toBe(0.85);
+
+    const bm25FirstScore = computeL1CompositeScore(
+      {
+        asset: DualLayerAssetSchema.parse({
+          assetId: "pb-a",
+          projectId,
+          assetType: "playbook_delta",
+          slug: "pb-a",
+          nicheBucket: "commands",
+          status: "active",
+          version: 1,
+          policyKey: pk,
+          portableCore: {
+            kind: "playbook_delta",
+            entryKind: "empirical_invariant",
+            section: "commands",
+            statement: "Sample command invariant",
+            rationale: "test",
+            priority: 60,
+            tokenEstimate: 10,
+            verifiedEvidenceRef: { episodeId: "ep1", verifierId: "cli_code_git", outcome: "verified_pass" }
+          },
+          confidence: 0.8,
+          createdAt: now,
+          updatedAt: now
+        }),
+        normBm25: 0.95,
+        matchedTokenRatio: 0.9
+      },
+      now,
+      { bm25Weight: 0.85, statusWeight: 0.05, confidenceWeight: 0.05, recencyWeight: 0.05 }
+    );
+    expect(bm25FirstScore).toBeGreaterThan(0.88);
   });
 });

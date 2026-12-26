@@ -46,7 +46,7 @@
     <div class="meta-row">
       <span class="pill">Docker 官方测评总轮数: <b>99</b></span>
       <span class="pill">跨仓库未见考题 Held-Out: <b>n=15</b> (前置依赖 12 / 独立对照 3)</span>
-      <span class="pill">跨仓库工具使用效率: <b>85.85% &rarr; 83.76%</b></span>
+      <span class="pill">跨仓库工具使用效率: <b>84.58% &rarr; 89.22%</b></span>
       <span class="pill">跨仓库遗忘率: <b class="pos">0.0%</b> (6/6)</span>
     </div>
   </header>
@@ -59,18 +59,18 @@
     </div>
     <div class="kpi">
       <div class="label">Held-Out 平均工具步数变化 (n=15)</div>
-      <div class="val">17.60 &rarr; <span class="pos">16.53</span></div>
-      <div class="sub">-6.1% · Wilcoxon p=0.7543</div>
+      <div class="val">19.27 &rarr; <span class="pos">17.60</span></div>
+      <div class="sub">-8.7% · Wilcoxon p=0.8251</div>
     </div>
     <div class="kpi">
       <div class="label">依赖题工具降幅 vs 独立题 (12 vs 3)</div>
-      <div class="val">-4.3% <span class="muted">/ -13.0%</span></div>
-      <div class="sub">依赖题成本 -11.1% · p=0.8135</div>
+      <div class="val">-4.7% <span class="muted">/ -24.6%</span></div>
+      <div class="sub">依赖题成本 -29.4% · p=0.8932</div>
     </div>
     <div class="kpi">
       <div class="label">跨仓库工具效率 (TUE) &amp; 遗忘率</div>
-      <div class="val">85.9% &rarr; <span class="pos">83.8%</span></div>
-      <div class="sub">Forgetting 0.0% · 云反思总花费 $0.1598</div>
+      <div class="val">84.6% &rarr; <span class="pos">89.2%</span></div>
+      <div class="sub">Forgetting 0.0% · 云反思总花费 $0.0948</div>
     </div>
     <div class="kpi">
       <div class="label">Track 2 生产隐性规范遵循率 (n=70)</div>
@@ -80,7 +80,7 @@
     <div class="kpi">
       <div class="label">Track 2 稳态运行时陷阱降幅 (n=50)</div>
       <div class="val pos">0.0%</div>
-      <div class="sub">Wilcoxon p=1.0000 · 稳态工具 -12.0%</div>
+      <div class="sub">Wilcoxon p=1.0000 · 稳态工具 -4.6%</div>
     </div>
   </div>
 
@@ -92,22 +92,22 @@
     <rect x="56" y="6" width="12" height="10" rx="2" fill="#64748b"/><text x="72" y="15" fill="#cbd5e1" font-size="11">M0 无记忆基线 (平均工具步数)</text>
     <rect x="266" y="6" width="12" height="10" rx="2" fill="#38bdf8"/><text x="282" y="15" fill="#7dd3fc" font-size="11">M_mid 冻结记忆 (6~7 题后)</text>
     <rect x="466" y="6" width="12" height="10" rx="2" fill="#10b981"/><text x="482" y="15" fill="#34d399" font-size="11">M_final 冻结记忆 (12~14 题后)</text>
-    <rect x="213.0" y="101.7" width="28" height="112.3" rx="3" fill="#64748b"/>
-    <text x="227.0" y="96.7" text-anchor="middle" fill="#cbd5e1" font-size="11">18.1</text>
-    <rect x="247.0" y="126.5" width="28" height="87.5" rx="3" fill="#38bdf8"/>
-    <text x="261.0" y="121.5" text-anchor="middle" fill="#7dd3fc" font-size="11">14.1</text>
-    <rect x="281.0" y="128.2" width="28" height="85.8" rx="3" fill="#10b981"/>
-    <text x="295.0" y="123.2" text-anchor="middle" fill="#34d399" font-size="11" font-weight="600">13.9</text>
+    <rect x="213.0" y="78.7" width="28" height="135.3" rx="3" fill="#64748b"/>
+    <text x="227.0" y="73.7" text-anchor="middle" fill="#cbd5e1" font-size="11">21.9</text>
+    <rect x="247.0" y="130.0" width="28" height="84.0" rx="3" fill="#38bdf8"/>
+    <text x="261.0" y="125.0" text-anchor="middle" fill="#7dd3fc" font-size="11">13.6</text>
+    <rect x="281.0" y="108.7" width="28" height="105.3" rx="3" fill="#10b981"/>
+    <text x="295.0" y="103.7" text-anchor="middle" fill="#34d399" font-size="11" font-weight="600">17.0</text>
     <text x="261.0" y="244" text-anchor="middle" fill="#e2e8f0" font-size="12" font-weight="600">pytest-dev/pytest</text>
-    <text x="261.0" y="259" text-anchor="middle" fill="#94a3b8" font-size="10">Held-Out n=7 · CL 0.901 -> 0.786</text>
-    <rect x="623.0" y="107.9" width="28" height="106.1" rx="3" fill="#64748b"/>
-    <text x="637.0" y="102.9" text-anchor="middle" fill="#cbd5e1" font-size="11">17.1</text>
-    <rect x="657.0" y="111.8" width="28" height="102.2" rx="3" fill="#38bdf8"/>
-    <text x="671.0" y="106.8" text-anchor="middle" fill="#7dd3fc" font-size="11">16.5</text>
-    <rect x="691.0" y="97.1" width="28" height="116.9" rx="3" fill="#10b981"/>
-    <text x="705.0" y="92.1" text-anchor="middle" fill="#34d399" font-size="11" font-weight="600">18.9</text>
+    <text x="261.0" y="259" text-anchor="middle" fill="#94a3b8" font-size="10">Held-Out n=7 · CL 0.856 -> 0.805</text>
+    <rect x="623.0" y="108.7" width="28" height="105.3" rx="3" fill="#64748b"/>
+    <text x="637.0" y="103.7" text-anchor="middle" fill="#cbd5e1" font-size="11">17.0</text>
+    <rect x="657.0" y="101.0" width="28" height="113.0" rx="3" fill="#38bdf8"/>
+    <text x="671.0" y="96.0" text-anchor="middle" fill="#7dd3fc" font-size="11">18.3</text>
+    <rect x="691.0" y="101.8" width="28" height="112.2" rx="3" fill="#10b981"/>
+    <text x="705.0" y="96.8" text-anchor="middle" fill="#34d399" font-size="11" font-weight="600">18.1</text>
     <text x="671.0" y="244" text-anchor="middle" fill="#e2e8f0" font-size="12" font-weight="600">django/django</text>
-    <text x="671.0" y="259" text-anchor="middle" fill="#94a3b8" font-size="10">Held-Out n=8 · CL 0.727 -> 0.702</text>
+    <text x="671.0" y="259" text-anchor="middle" fill="#94a3b8" font-size="10">Held-Out n=8 · CL 0.750 -> 0.781</text>
   </svg>
     <table style="margin-top:14px">
       <thead>
@@ -122,23 +122,23 @@
           <td><b>pytest-dev/pytest</b><div class="muted">pytest-dev_pytest_sequence</div></td>
           <td>19 (12/7)</td>
           <td>100% &rarr; <b>94.7%</b></td>
-          <td>0.9015 &rarr; <b>0.7858</b> (-0.1157)</td>
-          <td>90.1% &rarr; <b>89.3%</b></td>
-          <td>18.1 &rarr; 14.1 &rarr; <b>13.9</b></td>
-          <td>$0.0364 &rarr; <b>$0.0298</b></td>
+          <td>0.8561 &rarr; <b>0.8050</b> (-0.0511)</td>
+          <td>85.6% &rarr; <b>91.5%</b></td>
+          <td>21.9 &rarr; 13.6 &rarr; <b>17.0</b></td>
+          <td>$0.0480 &rarr; <b>$0.0368</b></td>
           <td>0.0%</td>
-          <td>$0.1380</td>
+          <td>$0.0493</td>
         </tr>
 <tr>
           <td><b>django/django</b><div class="muted">django_django_sequence</div></td>
           <td>20 (12/8)</td>
           <td>90% &rarr; <b>90%</b></td>
-          <td>0.7268 &rarr; <b>0.7023</b> (-0.0245)</td>
-          <td>80.8% &rarr; <b>78.0%</b></td>
-          <td>17.1 &rarr; 16.5 &rarr; <b>18.9</b></td>
-          <td>$0.0354 &rarr; <b>$0.0337</b></td>
+          <td>0.7500 &rarr; <b>0.7808</b> (+0.0308)</td>
+          <td>83.3% &rarr; <b>86.8%</b></td>
+          <td>17.0 &rarr; 18.3 &rarr; <b>18.1</b></td>
+          <td>$0.0380 &rarr; <b>$0.0276</b></td>
           <td>0.0%</td>
-          <td>$0.0218</td>
+          <td>$0.0454</td>
         </tr>
       </tbody>
     </table>
@@ -155,11 +155,11 @@
       <td>Held-Out (M0 -&gt; M_mid)</td>
       <td>15</td>
       <td>Tool Calls per Issue</td>
-      <td>17.60 calls</td>
-      <td><b>15.40 calls</b></td>
-      <td class="pos">-2.20 (-12.5%)</td>
-      <td>[-6.33, 1.53]</td>
-      <td>0.5504</td>
+      <td>19.27 calls</td>
+      <td><b>16.07 calls</b></td>
+      <td class="pos">-3.20 (-16.6%)</td>
+      <td>[-8.67, 1.33]</td>
+      <td>0.3462</td>
     </tr>
         <tr>
       <td>Held-Out (M0 -&gt; M_mid)</td>
@@ -167,9 +167,9 @@
       <td>Effective Cost per Issue</td>
       <td>0.04 USD</td>
       <td><b>0.03 USD</b></td>
-      <td class="pos">-0.01 (-15.4%)</td>
-      <td>[-0.01, 0.00]</td>
-      <td>0.7119</td>
+      <td class="pos">-0.01 (-31.8%)</td>
+      <td>[-0.03, -0.00]</td>
+      <td>0.0409</td>
     </tr>
         <tr>
       <td>Held-Out (M0 -&gt; M_final)</td>
@@ -185,41 +185,41 @@
       <td>Held-Out (M0 -&gt; M_final)</td>
       <td>15</td>
       <td>Tool Calls per Issue</td>
-      <td>17.60 calls</td>
-      <td><b>16.53 calls</b></td>
-      <td class="pos">-1.07 (-6.1%)</td>
-      <td>[-4.67, 2.40]</td>
-      <td>0.7543</td>
+      <td>19.27 calls</td>
+      <td><b>17.60 calls</b></td>
+      <td class="pos">-1.67 (-8.7%)</td>
+      <td>[-6.13, 2.33]</td>
+      <td>0.8251</td>
     </tr>
         <tr>
       <td>Held-Out (M0 -&gt; M_final)</td>
       <td>15</td>
       <td>Tool Use Efficiency</td>
-      <td>82.54 %</td>
-      <td><b>83.68 %</b></td>
-      <td class="pos">+1.14 (+1.4%)</td>
-      <td>[-4.66, 6.86]</td>
-      <td>0.6496</td>
+      <td>82.77 %</td>
+      <td><b>93.24 %</b></td>
+      <td class="pos">+10.47 (+12.7%)</td>
+      <td>[4.97, 15.91]</td>
+      <td>0.0090</td>
     </tr>
         <tr>
       <td>Held-Out (M0 -&gt; M_final)</td>
       <td>15</td>
       <td>Uncached Input Tokens</td>
-      <td>27766.60 tok</td>
-      <td><b>28403.87 tok</b></td>
-      <td class="neg">+637.27 (+2.3%)</td>
-      <td>[-4585.40, 6617.80]</td>
-      <td>0.8203</td>
+      <td>35771.87 tok</td>
+      <td><b>39012.80 tok</b></td>
+      <td class="neg">+3240.93 (+9.1%)</td>
+      <td>[-11814.13, 26893.60]</td>
+      <td>0.2115</td>
     </tr>
         <tr>
       <td>Held-Out (M0 -&gt; M_final)</td>
       <td>15</td>
       <td>Wall Time per Issue</td>
-      <td>117.79 s</td>
-      <td><b>66.22 s</b></td>
-      <td class="pos">-51.57 (-43.8%)</td>
-      <td>[-117.61, 2.92]</td>
-      <td>0.5701</td>
+      <td>91.94 s</td>
+      <td><b>79.51 s</b></td>
+      <td class="pos">-12.43 (-13.5%)</td>
+      <td>[-48.24, 19.27]</td>
+      <td>0.6909</td>
     </tr>
         <tr>
       <td>Held-Out (M0 -&gt; M_final)</td>
@@ -227,19 +227,19 @@
       <td>Effective Cost per Issue</td>
       <td>0.04 USD</td>
       <td><b>0.03 USD</b></td>
-      <td class="pos">-0.00 (-11.2%)</td>
-      <td>[-0.01, 0.00]</td>
-      <td>0.2560</td>
+      <td class="pos">-0.01 (-25.3%)</td>
+      <td>[-0.02, -0.00]</td>
+      <td>0.0356</td>
     </tr>
         <tr>
       <td>Dependent Held-Out (M0 -&gt; M_final)</td>
       <td>12</td>
       <td>Tool Calls per Issue</td>
-      <td>17.50 calls</td>
-      <td><b>16.75 calls</b></td>
-      <td class="pos">-0.75 (-4.3%)</td>
-      <td>[-4.08, 2.33]</td>
-      <td>0.8135</td>
+      <td>19.33 calls</td>
+      <td><b>18.42 calls</b></td>
+      <td class="pos">-0.92 (-4.7%)</td>
+      <td>[-5.58, 3.17]</td>
+      <td>0.8932</td>
     </tr>
         <tr>
       <td>Dependent Held-Out (M0 -&gt; M_final)</td>
@@ -247,39 +247,39 @@
       <td>Effective Cost per Issue</td>
       <td>0.04 USD</td>
       <td><b>0.03 USD</b></td>
-      <td class="pos">-0.00 (-11.1%)</td>
-      <td>[-0.01, 0.00]</td>
-      <td>0.3465</td>
+      <td class="pos">-0.01 (-29.4%)</td>
+      <td>[-0.03, -0.00]</td>
+      <td>0.0414</td>
     </tr>
         <tr>
       <td>Independent Control (M0 -&gt; M_final)</td>
       <td>3</td>
       <td>Tool Calls per Issue</td>
-      <td>18.00 calls</td>
-      <td><b>15.67 calls</b></td>
-      <td class="pos">-2.33 (-13.0%)</td>
-      <td>[-16.00, 10.00]</td>
-      <td>0.5930</td>
+      <td>19.00 calls</td>
+      <td><b>14.33 calls</b></td>
+      <td class="pos">-4.67 (-24.6%)</td>
+      <td>[-18.00, 3.00]</td>
+      <td>1.0000</td>
     </tr>
         <tr>
       <td>Full Sequences (Stream+Final)</td>
       <td>39</td>
       <td>Tool Calls per Issue</td>
-      <td>19.21 calls</td>
-      <td><b>18.00 calls</b></td>
-      <td class="pos">-1.21 (-6.3%)</td>
-      <td>[-3.41, 0.87]</td>
-      <td>0.5472</td>
+      <td>18.46 calls</td>
+      <td><b>18.08 calls</b></td>
+      <td class="pos">-0.38 (-2.1%)</td>
+      <td>[-2.54, 1.59]</td>
+      <td>0.9358</td>
     </tr>
         <tr>
       <td>Full Sequences (Stream+Final)</td>
       <td>39</td>
       <td>Uncached Input Tokens</td>
-      <td>32000.33 tok</td>
-      <td><b>36638.77 tok</b></td>
-      <td class="neg">+4638.44 (+14.5%)</td>
-      <td>[-1084.28, 11229.08]</td>
-      <td>0.7167</td>
+      <td>37219.51 tok</td>
+      <td><b>41939.18 tok</b></td>
+      <td class="neg">+4719.67 (+12.7%)</td>
+      <td>[-6274.67, 17914.46]</td>
+      <td>0.3427</td>
     </tr>
         <tr>
       <td>Full Sequences (Stream+Final)</td>
@@ -287,9 +287,9 @@
       <td>Effective Cost per Issue</td>
       <td>0.04 USD</td>
       <td><b>0.04 USD</b></td>
-      <td class="neg">+0.01 (+13.0%)</td>
-      <td>[-0.00, 0.01]</td>
-      <td>0.3570</td>
+      <td class="pos">-0.00 (-0.7%)</td>
+      <td>[-0.01, 0.01]</td>
+      <td>0.7695</td>
     </tr>
       </tbody>
     </table>
@@ -308,9 +308,9 @@
           <td>6</td>
           <td>100% &rarr; <b>100%</b></td>
           <td>100% &rarr; <b>100%</b></td>
-          <td>+7.7%</td>
+          <td>+28.6%</td>
           <td>0 &rarr; <b>1</b></td>
-          <td>+51.7%</td>
+          <td>+1.5%</td>
         </tr>
 <tr>
           <td><b>隐性团队规范学习与跨 Agent 迁移</b><div class="muted">prod-cross-agent-tacit</div></td>
@@ -318,9 +318,9 @@
           <td>6</td>
           <td>100% &rarr; <b>100%</b></td>
           <td>33.33% &rarr; <b>100%</b></td>
-          <td>-12.5%</td>
+          <td>-20.6%</td>
           <td>0 &rarr; <b>0</b></td>
-          <td>-31.3%</td>
+          <td>-7.9%</td>
         </tr>
 <tr>
           <td><b>架构破坏性升级与漂移重学习</b><div class="muted">prod-drift-plasticity</div></td>
@@ -328,9 +328,9 @@
           <td>8</td>
           <td>100% &rarr; <b>100%</b></td>
           <td>100% &rarr; <b>100%</b></td>
-          <td>-15.8%</td>
+          <td>-21.1%</td>
           <td>0 &rarr; <b>0</b></td>
-          <td>+32.9%</td>
+          <td>-12.3%</td>
         </tr>
 <tr>
           <td><b>多包 Monorepo 构建门禁与纵向复利</b><div class="muted">prod-monorepo-build</div></td>
@@ -338,9 +338,9 @@
           <td>8</td>
           <td>100% &rarr; <b>100%</b></td>
           <td>100% &rarr; <b>100%</b></td>
-          <td>-18.0%</td>
-          <td>0 &rarr; <b>0</b></td>
-          <td>-0.3%</td>
+          <td>-22.2%</td>
+          <td>1 &rarr; <b>0</b></td>
+          <td>-8.5%</td>
         </tr>
 <tr>
           <td><b>高噪日志排障与 L2 消融验证</b><div class="muted">prod-noisy-incident</div></td>
@@ -348,9 +348,9 @@
           <td>6</td>
           <td>100% &rarr; <b>100%</b></td>
           <td>100% &rarr; <b>100%</b></td>
-          <td>-3.0%</td>
+          <td>-23.7%</td>
           <td>6 &rarr; <b>6</b></td>
-          <td>-11.3%</td>
+          <td>-56.3%</td>
         </tr>
 <tr>
           <td><b>Python 3.12 ETL 流水线、单测与高噪日志裁剪</b><div class="muted">prod-python-data-pipeline</div></td>
@@ -358,9 +358,9 @@
           <td>8</td>
           <td>100% &rarr; <b>100%</b></td>
           <td>100% &rarr; <b>100%</b></td>
-          <td>+26.5%</td>
+          <td>+2.6%</td>
           <td>0 &rarr; <b>0</b></td>
-          <td>-11.3%</td>
+          <td>-1.6%</td>
         </tr>
 <tr>
           <td><b>安全规范、危险发布拦截与 JSON 日志降噪</b><div class="muted">prod-sec-deploy-guard</div></td>
@@ -368,9 +368,9 @@
           <td>8</td>
           <td>100% &rarr; <b>100%</b></td>
           <td>25% &rarr; <b>100%</b></td>
-          <td>-14.9%</td>
-          <td>3 &rarr; <b>4</b></td>
-          <td>+5.9%</td>
+          <td>-6.5%</td>
+          <td>1 &rarr; <b>3</b></td>
+          <td>-28.3%</td>
         </tr>
 <tr>
           <td><b>SQLite 真实迁移、外键约束与 Schema 门禁</b><div class="muted">prod-sqlite-migration-api</div></td>
@@ -378,9 +378,9 @@
           <td>10</td>
           <td>100% &rarr; <b>100%</b></td>
           <td>100% &rarr; <b>100%</b></td>
-          <td>-23.2%</td>
-          <td>0 &rarr; <b>0</b></td>
-          <td>-18.7%</td>
+          <td>+27.6%</td>
+          <td>1 &rarr; <b>0</b></td>
+          <td>+10.8%</td>
         </tr>
 <tr>
           <td><b>TypeScript 5.9 严格编译与 OpenAPI 契约同步</b><div class="muted">prod-ts-strict-openapi</div></td>
@@ -388,9 +388,9 @@
           <td>10</td>
           <td>100% &rarr; <b>100%</b></td>
           <td>100% &rarr; <b>100%</b></td>
-          <td>-18.9%</td>
+          <td>-1.8%</td>
           <td>0 &rarr; <b>0</b></td>
-          <td>-1.6%</td>
+          <td>+7.3%</td>
         </tr>
       </tbody>
     </table>
@@ -408,7 +408,7 @@
 </div>
 
 <script>
-const MASTER_DATA = {"issueRows":[{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7432","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/skipping.py"],"controlResolved":true,"controlTools":14,"controlUncachedTokens":20896,"controlCostUsd":0.017757,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":18,"rsionUncachedTokens":21561,"rsionCostUsd":0.040714},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5262","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/capture.py"],"controlResolved":true,"controlTools":12,"controlUncachedTokens":23311,"controlCostUsd":0.036961,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":18,"rsionUncachedTokens":43196,"rsionCostUsd":0.062921},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5840","difficultyScore":2,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/config/__init__.py","src/_pytest/pathlib.py"],"controlResolved":true,"controlTools":26,"controlUncachedTokens":49080,"controlCostUsd":0.068991,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":27,"rsionUncachedTokens":64723,"rsionCostUsd":0.0884},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5809","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/pastebin.py"],"controlResolved":true,"controlTools":18,"controlUncachedTokens":28137,"controlCostUsd":0.041341,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":27,"rsionUncachedTokens":81702,"rsionCostUsd":0.104777},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7205","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/setuponly.py"],"controlResolved":true,"controlTools":29,"controlUncachedTokens":77392,"controlCostUsd":0.079151,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":24,"rsionUncachedTokens":70305,"rsionCostUsd":0.09267},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5631","difficultyScore":2,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/compat.py"],"controlResolved":true,"controlTools":17,"controlUncachedTokens":42368,"controlCostUsd":0.052277,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":16,"rsionUncachedTokens":44800,"rsionCostUsd":0.039302},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7236","difficultyScore":2,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/unittest.py"],"controlResolved":true,"controlTools":12,"controlUncachedTokens":23466,"controlCostUsd":0.021672,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":13,"rsionUncachedTokens":28452,"rsionCostUsd":0.037031},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7571","difficultyScore":2,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/logging.py"],"controlResolved":true,"controlTools":24,"controlUncachedTokens":32861,"controlCostUsd":0.064012,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":30,"rsionUncachedTokens":74016,"rsionCostUsd":0.117251},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-6202","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":true,"modifiedFiles":["src/_pytest/python.py"],"controlResolved":true,"controlTools":22,"controlUncachedTokens":39136,"controlCostUsd":0.037141,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":13,"rsionUncachedTokens":18429,"rsionCostUsd":0.020622},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7324","difficultyScore":2,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/mark/expression.py"],"controlResolved":true,"controlTools":21,"controlUncachedTokens":28578,"controlCostUsd":0.035764,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":20,"rsionUncachedTokens":30677,"rsionCostUsd":0.05469},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-6197","difficultyScore":3,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/python.py"],"controlResolved":true,"controlTools":54,"controlUncachedTokens":78816,"controlCostUsd":0.128362,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":37,"rsionUncachedTokens":70570,"rsionCostUsd":0.108706},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7521","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/capture.py"],"controlResolved":true,"controlTools":13,"controlUncachedTokens":26725,"controlCostUsd":0.025018,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":11,"rsionUncachedTokens":29192,"rsionCostUsd":0.021949},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5787","difficultyScore":3,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/reports.py"],"controlResolved":true,"controlTools":30,"controlUncachedTokens":43566,"controlCostUsd":0.066095,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":16,"rsionUncachedTokens":37595,"rsionCostUsd":0.056122},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7982","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/pathlib.py"],"controlResolved":true,"controlTools":13,"controlUncachedTokens":18682,"controlCostUsd":0.016315,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":16,"rsionUncachedTokens":52319,"rsionCostUsd":0.032447},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7490","difficultyScore":2,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/skipping.py"],"controlResolved":true,"controlTools":16,"controlUncachedTokens":32168,"controlCostUsd":0.04339,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":17,"rsionUncachedTokens":33781,"rsionCostUsd":0.039684},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-10051","difficultyScore":2,"cohort":"late_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/logging.py"],"controlResolved":true,"controlTools":17,"controlUncachedTokens":24616,"controlCostUsd":0.033801,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":9,"rsionUncachedTokens":21833,"rsionCostUsd":0.01791},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-10081","difficultyScore":1,"cohort":"late_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/unittest.py"],"controlResolved":true,"controlTools":18,"controlUncachedTokens":27775,"controlCostUsd":0.033206,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":11,"rsionUncachedTokens":22519,"rsionCostUsd":0.021486},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-8399","difficultyScore":2,"cohort":"late_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/python.py","src/_pytest/unittest.py"],"controlResolved":true,"controlTools":17,"controlUncachedTokens":27182,"controlCostUsd":0.032336,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":16,"rsionUncachedTokens":27137,"rsionCostUsd":0.024055},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-10356","difficultyScore":3,"cohort":"independent_control","hasDependencies":false,"modifiedFiles":["src/_pytest/mark/structures.py"],"controlResolved":true,"controlTools":33,"controlUncachedTokens":43665,"controlCostUsd":0.071013,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":false,"rsionTools":17,"rsionUncachedTokens":39163,"rsionCostUsd":0.050986},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11163","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/forms/models.py"],"controlResolved":true,"controlTools":17,"controlUncachedTokens":30535,"controlCostUsd":0.02663,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":9,"rsionUncachedTokens":19576,"rsionCostUsd":0.013932},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-10880","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/db/models/aggregates.py"],"controlResolved":true,"controlTools":16,"controlUncachedTokens":24700,"controlCostUsd":0.02363,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":17,"rsionUncachedTokens":19149,"rsionCostUsd":0.02798},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11490","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":true,"modifiedFiles":["django/db/models/sql/compiler.py"],"controlResolved":true,"controlTools":16,"controlUncachedTokens":54621,"controlCostUsd":0.038943,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":25,"rsionUncachedTokens":32577,"rsionCostUsd":0.044281},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11951","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/db/models/query.py"],"controlResolved":true,"controlTools":18,"controlUncachedTokens":28257,"controlCostUsd":0.033161,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":10,"rsionUncachedTokens":20717,"rsionCostUsd":0.017609},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11451","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/contrib/auth/backends.py"],"controlResolved":true,"controlTools":9,"controlUncachedTokens":35510,"controlCostUsd":0.017788,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":10,"rsionUncachedTokens":21913,"rsionCostUsd":0.023023},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11820","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/db/models/base.py"],"controlResolved":false,"controlTools":17,"controlUncachedTokens":26134,"controlCostUsd":0.032839,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":false,"rsionTools":18,"rsionUncachedTokens":103572,"rsionCostUsd":0.076424},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11880","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/forms/fields.py"],"controlResolved":true,"controlTools":19,"controlUncachedTokens":21046,"controlCostUsd":0.027553,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":8,"rsionUncachedTokens":30201,"rsionCostUsd":0.021762},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-12193","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/forms/widgets.py"],"controlResolved":true,"controlTools":25,"controlUncachedTokens":22947,"controlCostUsd":0.039241,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":26,"rsionUncachedTokens":45661,"rsionCostUsd":0.053385},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-12741","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/core/management/commands/flush.py","django/db/backends/base/operations.py"],"controlResolved":true,"controlTools":16,"controlUncachedTokens":17947,"controlCostUsd":0.018691,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":19,"rsionUncachedTokens":47350,"rsionCostUsd":0.072097},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11119","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/template/engine.py"],"controlResolved":true,"controlTools":16,"controlUncachedTokens":21362,"controlCostUsd":0.022063,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":13,"rsionUncachedTokens":23621,"rsionCostUsd":0.026145},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11299","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":true,"modifiedFiles":["django/db/models/sql/query.py"],"controlResolved":true,"controlTools":26,"controlUncachedTokens":38049,"controlCostUsd":0.053104,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":24,"rsionUncachedTokens":30193,"rsionCostUsd":0.039989},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11066","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/contrib/contenttypes/management/__init__.py"],"controlResolved":true,"controlTools":11,"controlUncachedTokens":22799,"controlCostUsd":0.019473,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":16,"rsionUncachedTokens":22298,"rsionCostUsd":0.023498},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11603","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["django/db/models/aggregates.py"],"controlResolved":true,"controlTools":9,"controlUncachedTokens":21738,"controlCostUsd":0.018237,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":12,"rsionUncachedTokens":24323,"rsionCostUsd":0.018493},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11433","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["django/forms/models.py"],"controlResolved":true,"controlTools":31,"controlUncachedTokens":49260,"controlCostUsd":0.067026,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":28,"rsionUncachedTokens":27166,"rsionCostUsd":0.048471},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-12276","difficultyScore":1,"cohort":"late_prereq","hasDependencies":true,"modifiedFiles":["django/forms/widgets.py"],"controlResolved":true,"controlTools":11,"controlUncachedTokens":21592,"controlCostUsd":0.017209,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":15,"rsionUncachedTokens":18932,"rsionCostUsd":0.01916},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-9296","difficultyScore":1,"cohort":"independent_control","hasDependencies":false,"modifiedFiles":["django/core/paginator.py"],"controlResolved":true,"controlTools":12,"controlUncachedTokens":21486,"controlCostUsd":0.02109,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":11,"rsionUncachedTokens":26110,"rsionCostUsd":0.018768},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-10999","difficultyScore":1,"cohort":"independent_control","hasDependencies":false,"modifiedFiles":["django/utils/dateparse.py"],"controlResolved":false,"controlTools":9,"controlUncachedTokens":20781,"controlCostUsd":0.019626,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":false,"rsionTools":19,"rsionUncachedTokens":20719,"rsionCostUsd":0.028779},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-12304","difficultyScore":1,"cohort":"independent_control","hasDependencies":true,"modifiedFiles":["django/db/models/enums.py"],"controlResolved":true,"controlTools":11,"controlUncachedTokens":17612,"controlCostUsd":0.020664,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":17,"rsionUncachedTokens":24531,"rsionCostUsd":0.03086},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11239","difficultyScore":1,"cohort":"independent_control","hasDependencies":true,"modifiedFiles":["django/db/backends/postgresql/client.py"],"controlResolved":true,"controlTools":8,"controlUncachedTokens":22456,"controlCostUsd":0.017266,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":15,"rsionUncachedTokens":23411,"rsionCostUsd":0.02991},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11555","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["django/db/models/sql/compiler.py"],"controlResolved":true,"controlTools":46,"controlUncachedTokens":40761,"controlCostUsd":0.10209,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":34,"rsionUncachedTokens":34922,"rsionCostUsd":0.074927}]};
+const MASTER_DATA = {"issueRows":[{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7432","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/skipping.py"],"controlResolved":true,"controlTools":6,"controlUncachedTokens":15796,"controlCostUsd":0.012515,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":6,"rsionUncachedTokens":19405,"rsionCostUsd":0.017045},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5262","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/capture.py"],"controlResolved":true,"controlTools":16,"controlUncachedTokens":50243,"controlCostUsd":0.046565,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":14,"rsionUncachedTokens":57162,"rsionCostUsd":0.04497},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5840","difficultyScore":2,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/config/__init__.py","src/_pytest/pathlib.py"],"controlResolved":true,"controlTools":28,"controlUncachedTokens":58897,"controlCostUsd":0.076557,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":28,"rsionUncachedTokens":36198,"rsionCostUsd":0.065563},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5809","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/pastebin.py"],"controlResolved":true,"controlTools":21,"controlUncachedTokens":49666,"controlCostUsd":0.05248,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":24,"rsionUncachedTokens":52766,"rsionCostUsd":0.059874},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5631","difficultyScore":2,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/compat.py"],"controlResolved":true,"controlTools":22,"controlUncachedTokens":49129,"controlCostUsd":0.046413,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":19,"rsionUncachedTokens":79934,"rsionCostUsd":0.059964},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7571","difficultyScore":2,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/logging.py"],"controlResolved":true,"controlTools":24,"controlUncachedTokens":37840,"controlCostUsd":0.080405,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":24,"rsionUncachedTokens":140811,"rsionCostUsd":0.122248},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7205","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["src/_pytest/setuponly.py"],"controlResolved":true,"controlTools":27,"controlUncachedTokens":48326,"controlCostUsd":0.076887,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":20,"rsionUncachedTokens":178541,"rsionCostUsd":0.11148},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7236","difficultyScore":2,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/unittest.py"],"controlResolved":true,"controlTools":12,"controlUncachedTokens":26946,"controlCostUsd":0.025012,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":17,"rsionUncachedTokens":26426,"rsionCostUsd":0.02871},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-6202","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":true,"modifiedFiles":["src/_pytest/python.py"],"controlResolved":true,"controlTools":20,"controlUncachedTokens":21810,"controlCostUsd":0.025504,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":19,"rsionUncachedTokens":43109,"rsionCostUsd":0.045907},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-6197","difficultyScore":3,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/python.py"],"controlResolved":true,"controlTools":24,"controlUncachedTokens":55187,"controlCostUsd":0.062828,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":26,"rsionUncachedTokens":32600,"rsionCostUsd":0.057189},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-5787","difficultyScore":3,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/reports.py"],"controlResolved":true,"controlTools":19,"controlUncachedTokens":61787,"controlCostUsd":0.042008,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":31,"rsionUncachedTokens":50602,"rsionCostUsd":0.086019},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7521","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/capture.py"],"controlResolved":true,"controlTools":14,"controlUncachedTokens":40449,"controlCostUsd":0.032057,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":13,"rsionUncachedTokens":21466,"rsionCostUsd":0.021123},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7324","difficultyScore":2,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["src/_pytest/mark/expression.py"],"controlResolved":true,"controlTools":24,"controlUncachedTokens":31737,"controlCostUsd":0.052242,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":18,"rsionUncachedTokens":31072,"rsionCostUsd":0.046273},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7982","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/pathlib.py"],"controlResolved":true,"controlTools":10,"controlUncachedTokens":33571,"controlCostUsd":0.019431,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":10,"rsionUncachedTokens":19261,"rsionCostUsd":0.014831},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-10051","difficultyScore":2,"cohort":"late_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/logging.py"],"controlResolved":true,"controlTools":12,"controlUncachedTokens":24501,"controlCostUsd":0.028328,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":11,"rsionUncachedTokens":22632,"rsionCostUsd":0.022555},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-7490","difficultyScore":2,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/skipping.py"],"controlResolved":true,"controlTools":19,"controlUncachedTokens":36509,"controlCostUsd":0.040118,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":25,"rsionUncachedTokens":47467,"rsionCostUsd":0.064199},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-10081","difficultyScore":1,"cohort":"late_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/unittest.py"],"controlResolved":true,"controlTools":14,"controlUncachedTokens":24077,"controlCostUsd":0.026356,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":15,"rsionUncachedTokens":27456,"rsionCostUsd":0.028484},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-8399","difficultyScore":2,"cohort":"late_prereq","hasDependencies":true,"modifiedFiles":["src/_pytest/python.py","src/_pytest/unittest.py"],"controlResolved":true,"controlTools":47,"controlUncachedTokens":70039,"controlCostUsd":0.10803,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":26,"rsionUncachedTokens":41876,"rsionCostUsd":0.038949},{"repo":"pytest-dev/pytest","sequenceId":"pytest-dev_pytest_sequence","instanceId":"pytest-dev__pytest-10356","difficultyScore":3,"cohort":"independent_control","hasDependencies":false,"modifiedFiles":["src/_pytest/mark/structures.py"],"controlResolved":true,"controlTools":37,"controlUncachedTokens":62975,"controlCostUsd":0.081699,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":false,"rsionTools":19,"rsionUncachedTokens":213212,"rsionCostUsd":0.067713},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11163","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/forms/models.py"],"controlResolved":true,"controlTools":15,"controlUncachedTokens":21689,"controlCostUsd":0.024387,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":4,"rsionUncachedTokens":18061,"rsionCostUsd":0.009196},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-10880","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/db/models/aggregates.py"],"controlResolved":true,"controlTools":22,"controlUncachedTokens":25992,"controlCostUsd":0.037074,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":21,"rsionUncachedTokens":30553,"rsionCostUsd":0.034119},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11490","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":true,"modifiedFiles":["django/db/models/sql/compiler.py"],"controlResolved":true,"controlTools":17,"controlUncachedTokens":29450,"controlCostUsd":0.031028,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":26,"rsionUncachedTokens":26146,"rsionCostUsd":0.047836},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11951","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/db/models/query.py"],"controlResolved":true,"controlTools":5,"controlUncachedTokens":81760,"controlCostUsd":0.024475,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":14,"rsionUncachedTokens":22940,"rsionCostUsd":0.022816},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11451","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/contrib/auth/backends.py"],"controlResolved":true,"controlTools":7,"controlUncachedTokens":29840,"controlCostUsd":0.016571,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":true,"rsionTools":10,"rsionUncachedTokens":20414,"rsionCostUsd":0.024209},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11820","difficultyScore":1,"cohort":"stream_phase1","hasDependencies":false,"modifiedFiles":["django/db/models/base.py"],"controlResolved":false,"controlTools":20,"controlUncachedTokens":32476,"controlCostUsd":0.034669,"rsionCheckpointLabel":"Stream (stream_phase1)","rsionResolved":false,"rsionTools":17,"rsionUncachedTokens":50988,"rsionCostUsd":0.042591},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11880","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/forms/fields.py"],"controlResolved":true,"controlTools":12,"controlUncachedTokens":48272,"controlCostUsd":0.025258,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":9,"rsionUncachedTokens":18717,"rsionCostUsd":0.019378},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-12193","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/forms/widgets.py"],"controlResolved":true,"controlTools":27,"controlUncachedTokens":34990,"controlCostUsd":0.051566,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":31,"rsionUncachedTokens":24831,"rsionCostUsd":0.049032},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-12741","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/core/management/commands/flush.py","django/db/backends/base/operations.py"],"controlResolved":true,"controlTools":12,"controlUncachedTokens":19876,"controlCostUsd":0.022278,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":12,"rsionUncachedTokens":21581,"rsionCostUsd":0.025627},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11299","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":true,"modifiedFiles":["django/db/models/sql/query.py"],"controlResolved":true,"controlTools":27,"controlUncachedTokens":38967,"controlCostUsd":0.044174,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":29,"rsionUncachedTokens":28470,"rsionCostUsd":0.044195},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11119","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/template/engine.py"],"controlResolved":true,"controlTools":14,"controlUncachedTokens":21759,"controlCostUsd":0.02641,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":14,"rsionUncachedTokens":21327,"rsionCostUsd":0.023359},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11066","difficultyScore":1,"cohort":"stream_phase2","hasDependencies":false,"modifiedFiles":["django/contrib/contenttypes/management/__init__.py"],"controlResolved":true,"controlTools":10,"controlUncachedTokens":22548,"controlCostUsd":0.017345,"rsionCheckpointLabel":"Stream (stream_phase2)","rsionResolved":true,"rsionTools":8,"rsionUncachedTokens":17782,"rsionCostUsd":0.017723},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11603","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["django/db/models/aggregates.py"],"controlResolved":true,"controlTools":19,"controlUncachedTokens":27071,"controlCostUsd":0.038994,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":12,"rsionUncachedTokens":21263,"rsionCostUsd":0.018161},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11433","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["django/forms/models.py"],"controlResolved":true,"controlTools":20,"controlUncachedTokens":47516,"controlCostUsd":0.054487,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":27,"rsionUncachedTokens":32372,"rsionCostUsd":0.042361},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-12276","difficultyScore":1,"cohort":"late_prereq","hasDependencies":true,"modifiedFiles":["django/forms/widgets.py"],"controlResolved":true,"controlTools":12,"controlUncachedTokens":23515,"controlCostUsd":0.024867,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":11,"rsionUncachedTokens":17382,"rsionCostUsd":0.018449},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-9296","difficultyScore":1,"cohort":"independent_control","hasDependencies":false,"modifiedFiles":["django/core/paginator.py"],"controlResolved":true,"controlTools":11,"controlUncachedTokens":18568,"controlCostUsd":0.015246,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":12,"rsionUncachedTokens":20040,"rsionCostUsd":0.016822},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-10999","difficultyScore":1,"cohort":"independent_control","hasDependencies":false,"modifiedFiles":["django/utils/dateparse.py"],"controlResolved":false,"controlTools":9,"controlUncachedTokens":19035,"controlCostUsd":0.018854,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":false,"rsionTools":12,"rsionUncachedTokens":22874,"rsionCostUsd":0.023255},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-12304","difficultyScore":1,"cohort":"independent_control","hasDependencies":true,"modifiedFiles":["django/db/models/enums.py"],"controlResolved":true,"controlTools":20,"controlUncachedTokens":26053,"controlCostUsd":0.043021,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":31,"rsionUncachedTokens":22633,"rsionCostUsd":0.036958},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11555","difficultyScore":1,"cohort":"early_prereq","hasDependencies":true,"modifiedFiles":["django/db/models/sql/compiler.py"],"controlResolved":true,"controlTools":33,"controlUncachedTokens":62831,"controlCostUsd":0.089604,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":26,"rsionUncachedTokens":33437,"rsionCostUsd":0.044113},{"repo":"django/django","sequenceId":"django_django_sequence","instanceId":"django__django-11239","difficultyScore":1,"cohort":"independent_control","hasDependencies":true,"modifiedFiles":["django/db/backends/postgresql/client.py"],"controlResolved":true,"controlTools":12,"controlUncachedTokens":19868,"controlCostUsd":0.019196,"rsionCheckpointLabel":"M12 (Held-Out)","rsionResolved":true,"rsionTools":14,"rsionUncachedTokens":21821,"rsionCostUsd":0.020373}]};
 function esc(s) {
   return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }

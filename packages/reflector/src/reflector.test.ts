@@ -23,13 +23,18 @@ import {
   ensureDefaultMetaPolicies,
   evaluateAdmissionGates,
   evaluateMetaPolicyShadowReplay,
+  evaluateParameterGuards,
   factorFailureDomain,
   patchSkillFromCoverage,
   planEpisodeReflection,
   pruneNegativeTransferAssets,
   recordOutcomeAndTransition,
+  runLocalMetaRsiSweep,
   runMetaRsiCycle,
-  sanitizeFilterPluginWire
+  sanitizeFilterPluginWire,
+  synthesizeObservationFilter,
+  synthesizeParameterGuardsFromRecovery,
+  synthesizeScriptedToolFromEpisode
 } from "./index.js";
 
 const tempDirs: string[] = [];
@@ -3305,10 +3310,117 @@ describe("@rsion/reflector", () => {
     expect(createdGene).toBeDefined();
     expect(createdGene?.portableCore.kind).toBe("strategy_gene");
     if (createdGene?.portableCore.kind === "strategy_gene") {
-      // Downgraded from block_recommended -> advise because `node tools/` matched passing b-3!
-      expect(createdGene.portableCore.actionPolicy.mode).toBe("advise");
+      // P0-2: b-1 ("node tools/diagnose.mjs") -> b-3 ("node tools/diagnose.mjs --fixed") has a flag delta;
+      // distillers strip overlapping broad "node tools/" pattern in favor of scoped parameterGuards, preserving block_recommended!
+      expect(createdGene.portableCore.actionPolicy.mode).toBe("block_recommended");
+      expect(createdGene.portableCore.parameterGuards.length).toBeGreaterThanOrEqual(1);
+      expect(createdGene.portableCore.commandOrActionPatterns).not.toContain("node tools/");
       expect(createdGene.portableCore.failureHistory[0]?.symptom).toContain("DIAG_CHECKSUM_MISMATCH");
     }
+
+    // Companion check: when recovered command is identical with zero flag/env delta, broad `node tools/` still downgrades to `advise`
+    const noParamDiffRouter = makeRouterFromConfig(cfg, store, {
+      forceOutput: {
+        reflect_plan: {
+          genes: [
+            {
+              slug: "diag-same-cmd-downgrade",
+              nicheDomainTag: "diag_same",
+              title: "Verify ledger before same-command diagnose",
+              summary: "Initialize sandbox state before running node diagnostic script unchanged.",
+              triggerCategories: ["shell"],
+              triggerKeywords: ["diagnose"],
+              commandOrActionPatterns: ["node tools/"],
+              errorSignatures: [],
+              symptom: "Diagnostic script failed before state repair",
+              rootCause: "Sandbox file missing",
+              deadEnds: ["Re-running without writing file"],
+              actionMode: "block_recommended",
+              rule: "Ensure state file exists first",
+              verifiedFix: "Write state file before running node tools/diagnose.mjs",
+              suggestedCommand: null,
+              expectedSignal: "DIAGNOSTICS_OK",
+              scopePathPatterns: [],
+              isHostOverlayOnly: false,
+              hostOverlayGuardrails: [],
+              confidence: 0.92
+            }
+          ],
+          playbookEntries: [],
+          filterPlugin: null,
+          skillAction: "none",
+          targetSkillSlug: null,
+          skillRationale: "Gene check only"
+        }
+      }
+    });
+    const { episode: epNoParamDiff } = store.ensureImplicitSession({
+      sessionId: "sess-abef-no-param-diff",
+      projectId,
+      hostId: "claude-code",
+      policyKey: pk
+    });
+    store.appendEvents(epNoParamDiff.episodeId, projectId, [
+      {
+        type: "AgentAction",
+        sessionId: epNoParamDiff.sessionId,
+        turnId: "t-1",
+        actionId: "np-1",
+        timestamp: now + 201,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:node",
+        paramsRedacted: { command: "node tools/diagnose.mjs" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epNoParamDiff.sessionId,
+        turnId: "t-1",
+        actionId: "np-1",
+        timestamp: now + 202,
+        status: "error",
+        exitCode: 1,
+        errorSignature: "shell:diag_np_err",
+        outputSnippetRedacted: "ERROR [DIAG_STATE_MISSING]",
+        rawTokenCount: 40
+      },
+      {
+        type: "AgentAction",
+        sessionId: epNoParamDiff.sessionId,
+        turnId: "t-2",
+        actionId: "np-2",
+        timestamp: now + 203,
+        actionCategory: "file_write",
+        hostToolName: "Write",
+        canonicalAction: "file.write",
+        paramsRedacted: { file_path: "state.json" }
+      },
+      {
+        type: "AgentAction",
+        sessionId: epNoParamDiff.sessionId,
+        turnId: "t-3",
+        actionId: "np-3",
+        timestamp: now + 204,
+        actionCategory: "shell",
+        hostToolName: "Bash",
+        canonicalAction: "shell.exec:node",
+        paramsRedacted: { command: "node tools/diagnose.mjs" }
+      },
+      {
+        type: "EnvironmentObservation",
+        sessionId: epNoParamDiff.sessionId,
+        turnId: "t-3",
+        actionId: "np-3",
+        timestamp: now + 205,
+        status: "ok",
+        exitCode: 0,
+        outputSnippetRedacted: "DIAGNOSTICS_OK",
+        rawTokenCount: 20
+      }
+    ]);
+    await new ConsolidationRunner({ store, router: noParamDiffRouter, config: cfg, syncMirror: false }).consolidateEpisode(epNoParamDiff.episodeId);
+    const downgradedSameCmd = store.getAssetBySlug(projectId, "diag-same-cmd-downgrade", "strategy_gene");
+    expect(downgradedSameCmd?.portableCore.kind === "strategy_gene" && downgradedSameCmd.portableCore.actionPolicy.mode).toBe("advise");
 
     // Bug E: Stage 2 created new skill despite unrelated l1Skill coverage failure!
     expect(abefRouter.getMockProvider().invocations.some((i) => i.operation === "distill_skill")).toBe(true);
@@ -4959,5 +5071,421 @@ describe("@rsion/reflector", () => {
       .all(epSweUncovered.episodeId) as Array<{ operation: string }>;
     expect(sweLedger.map((r) => r.operation)).toContain("reflect_plan");
     expect(sweLedger.map((r) => r.operation)).not.toContain("distill_skill");
+  });
+
+  it("synthesizes ParameterGuards & ScriptedTools deterministically, enforces 2-Hit Tier-1 deferral & pin_patch cooldown, repairs filters, enforces Gate 4/5 noise rejection, and runs $0 Meta-RSI sweep", async () => {
+    // 1. ParameterGuard deterministic diff synthesis & evaluation
+    const flagGuards = synthesizeParameterGuardsFromRecovery(
+      "node scripts/deploy.mjs --dry",
+      "NODE_ENV=production node scripts/deploy.mjs --verify"
+    );
+    expect(flagGuards.some((g) => g.requiredEnvVar === "NODE_ENV")).toBe(true);
+    expect(flagGuards.some((g) => Boolean(g.mustIncludeFlagRegex))).toBe(true);
+    expect(evaluateParameterGuards(flagGuards, "node scripts/deploy.mjs --dry")).toBe(true);
+    expect(evaluateParameterGuards(flagGuards, "NODE_ENV=production node scripts/deploy.mjs --verify")).toBe(false);
+
+    const home = makeTempDir();
+    const store = trackClose(RsionStore.open(path.join(home, "rsion.db"), { role: "worker", rsionHome: home }));
+    const projectId = "git:github.com/org/p0-p2-gates";
+    const pk: PolicyKey = { projectId, authContext: "local_dev", sensitivityTier: "internal" };
+    const now = Date.now();
+    store.upsertProject({ projectId, resolverType: "git_repo", driftAnchors: {} });
+
+    // 2. ScriptedTool deterministic episode extraction & allowlist check
+    const toolEpBundle = {
+      episode: {
+        episodeId: "ep-tool-1",
+        projectId,
+        hostId: "pi" as const,
+        sessionId: "s-tool",
+        policyKey: pk,
+        scope: { projectId, resolverType: "git_repo" as const, projectHash: "h1", driftAnchors: {} },
+        startedAt: now
+      },
+      events: [
+        {
+          eventId: "e1",
+          episodeId: "ep-tool-1",
+          projectId,
+          type: "AgentAction" as const,
+          sessionId: "s-tool",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: now + 1,
+          actionCategory: "shell" as const,
+          hostToolName: "bash",
+          canonicalAction: "shell.exec:pnpm",
+          paramsRedacted: { command: "pnpm test" }
+        },
+        {
+          eventId: "e2",
+          episodeId: "ep-tool-1",
+          projectId,
+          type: "EnvironmentObservation" as const,
+          sessionId: "s-tool",
+          turnId: "t1",
+          actionId: "a1",
+          timestamp: now + 2,
+          status: "ok" as const,
+          exitCode: 0,
+          outputSnippetRedacted: "Tests 5 passed",
+          rawTokenCount: 15
+        }
+      ]
+    };
+    const validTool = synthesizeScriptedToolFromEpisode(toolEpBundle, "ci-runner", ["pnpm", "node"]);
+    expect(validTool?.toolName).toBe("rsion_tool_ci_runner");
+    expect(validTool?.argvTemplate).toEqual(["pnpm", "test"]);
+    expect(synthesizeScriptedToolFromEpisode(toolEpBundle, "ci-runner", ["cargo"])).toBeUndefined();
+
+    // 3. 2-Hit deferred distill_skill + Tier-1 default routing
+    const cfg2Hit = makeMockConfig({
+      reflection: {
+        ...makeMockConfig().reflection,
+        frictionThresholdTier1: 10,
+        frictionThresholdTier2: 20,
+        metaRsiEveryNEpisodes: 3
+      }
+    });
+    const router2Hit = makeRouterFromConfig(cfg2Hit, store, {
+      forceOutput: {
+        reflect_plan: {
+          genes: [],
+          playbookEntries: [],
+          filterPlugin: null,
+          skillAction: "create",
+          targetSkillSlug: null,
+          skillRationale: "Multi-step workflow"
+        }
+      }
+    });
+    const appendCleanMultiStep = (sid: string, offset: number) => {
+      const { episode } = store.ensureImplicitSession({ sessionId: sid, projectId, hostId: "pi", policyKey: pk });
+      store.appendEvents(episode.episodeId, projectId, [
+        { type: "UserIntentOrSteering", sessionId: sid, turnId: "t0", timestamp: now + offset, textRedacted: "Edit two files and verify" },
+        { type: "AgentAction", sessionId: sid, turnId: "t1", actionId: "a1", timestamp: now + offset + 1, actionCategory: "file_write", hostToolName: "edit", canonicalAction: "file.edit", paramsRedacted: { path: "src/modA.ts" } },
+        { type: "AgentAction", sessionId: sid, turnId: "t2", actionId: "a2", timestamp: now + offset + 2, actionCategory: "file_write", hostToolName: "edit", canonicalAction: "file.edit", paramsRedacted: { path: "src/modB.ts" } },
+        { type: "AgentAction", sessionId: sid, turnId: "t3", actionId: "a3", timestamp: now + offset + 3, actionCategory: "file_read", hostToolName: "read", canonicalAction: "file.read", paramsRedacted: { path: "src/modA.ts" } },
+        { type: "AgentAction", sessionId: sid, turnId: "t4", actionId: "a4", timestamp: now + offset + 4, actionCategory: "file_read", hostToolName: "read", canonicalAction: "file.read", paramsRedacted: { path: "src/modB.ts" } },
+        { type: "AgentAction", sessionId: sid, turnId: "t5", actionId: "a5", timestamp: now + offset + 5, actionCategory: "shell", hostToolName: "bash", canonicalAction: "shell.exec:vitest", paramsRedacted: { command: "pnpm test" } },
+        { type: "EnvironmentObservation", sessionId: sid, turnId: "t5", actionId: "a5", timestamp: now + offset + 6, status: "ok", exitCode: 0, outputSnippetRedacted: "Tests 5 passed (5)", rawTokenCount: 18 }
+      ]);
+      return episode.episodeId;
+    };
+
+    const runner2Hit = new ConsolidationRunner({ store, router: router2Hit, config: cfg2Hit, syncMirror: false });
+    const ep1Id = appendCleanMultiStep("s-hit-1", 10);
+    await runner2Hit.consolidateEpisode(ep1Id);
+    expect(router2Hit.getMockProvider().invocations.filter((i) => i.operation === "distill_skill")).toHaveLength(0);
+
+    const ep2Id = appendCleanMultiStep("s-hit-2", 50);
+    await runner2Hit.consolidateEpisode(ep2Id);
+    const skillInvokes = router2Hit.getMockProvider().invocations.filter((i) => i.operation === "distill_skill");
+    expect(skillInvokes).toHaveLength(1);
+    expect(skillInvokes[0]?.tier).toBe("tier1");
+
+    // 3b. pin_patch failure threshold & cooldown (skipped steps wait for pinPatchMinFailures=2 & cooldown, then run tier1)
+    const ep2Skill = store.listAssets({ projectId, assetType: "procedural_skill" })[0]!;
+    const routerPin = makeRouterFromConfig(
+      makeMockConfig({
+        reflection: {
+          ...cfg2Hit.reflection,
+          frictionThresholdTier1: 10,
+          pinPatchMinFailures: 2,
+          pinPatchCooldownMs: 60_000,
+          pinPatchTier: "tier1"
+        }
+      }),
+      store
+    );
+    const runnerPin = new ConsolidationRunner({
+      store,
+      router: routerPin,
+      config: makeMockConfig({
+        reflection: {
+          ...cfg2Hit.reflection,
+          frictionThresholdTier1: 10,
+          pinPatchMinFailures: 2,
+          pinPatchCooldownMs: 60_000,
+          pinPatchTier: "tier1"
+        }
+      }),
+      syncMirror: false
+    });
+    const runSkippedCovEpisode = async (sid: string, tsOffset: number) => {
+      const { episode } = store.ensureImplicitSession({ sessionId: sid, projectId, hostId: "pi", policyKey: pk });
+      store.appendEvents(episode.episodeId, projectId, [
+        { type: "UserIntentOrSteering", sessionId: sid, turnId: "t0", timestamp: now + tsOffset, textRedacted: "Run workflow" },
+        {
+          type: "InterventionTelemetry",
+          sessionId: sid,
+          turnId: "t0",
+          timestamp: now + tsOffset + 1,
+          interventionId: `int-${sid}`,
+          assetId: ep2Skill.assetId,
+          assetVersion: ep2Skill.version,
+          layer: "L1",
+          directiveKind: "SkillDispatch",
+          injectedTokens: 50,
+          coverageSteps:
+            ep2Skill.portableCore.kind === "procedural_skill" && ep2Skill.portableCore.steps.length > 0
+              ? ep2Skill.portableCore.steps.map((s) => ({ stepId: s.stepId, state: "skipped" as const }))
+              : [
+                  { stepId: "step_1", state: "skipped" },
+                  { stepId: "step_2", state: "skipped" }
+                ],
+          ts: now + tsOffset + 1
+        },
+        { type: "AgentAction", sessionId: sid, turnId: "t1", actionId: "a1", timestamp: now + tsOffset + 2, actionCategory: "shell", hostToolName: "bash", canonicalAction: "shell.exec:pnpm", paramsRedacted: { command: "pnpm test" } },
+        { type: "EnvironmentObservation", sessionId: sid, turnId: "t1", actionId: "a1", timestamp: now + tsOffset + 3, status: "ok", exitCode: 0, outputSnippetRedacted: "Tests 5 passed", rawTokenCount: 15 }
+      ]);
+      await runnerPin.consolidateEpisode(episode.episodeId);
+    };
+    await runSkippedCovEpisode("s-pin-skip-1", 60);
+    expect(routerPin.getMockProvider().invocations.filter((i) => i.operation === "pin_patch")).toHaveLength(0);
+
+    // Bump failCount >= 2 with no prior pin_patch revision -> fires pin_patch and auto-escalates to tier2
+    store.db
+      .prepare("UPDATE assets SET fail_count = 2 WHERE asset_id = ?")
+      .run(ep2Skill.assetId);
+    await runSkippedCovEpisode("s-pin-skip-2", 70);
+    const pinInvokes = routerPin.getMockProvider().invocations.filter((i) => i.operation === "pin_patch");
+    expect(pinInvokes).toHaveLength(1);
+    expect(pinInvokes[0]?.tier).toBe("tier2");
+
+    // Immediate skipped follow-up within cooldown does not trigger another pin_patch call
+    await runSkippedCovEpisode("s-pin-skip-3", 75);
+    expect(routerPin.getMockProvider().invocations.filter((i) => i.operation === "pin_patch")).toHaveLength(1);
+
+    // Direct single-failure skill (<2 fails) defaults pin_patch to tier1
+    store.db.prepare("UPDATE assets SET fail_count = 0, status = 'active' WHERE asset_id = ?").run(ep2Skill.assetId);
+    await patchSkillFromCoverage({
+      store,
+      router: routerPin,
+      skillAssetId: ep2Skill.assetId,
+      episode: {
+        ...toolEpBundle,
+        ...toolEpBundle.episode
+      },
+      outcomes: [],
+      episodeCoverage: [{ stepId: "step_1", state: "failed" }],
+      tier: "tier1"
+    });
+    const allPinInvokes = routerPin.getMockProvider().invocations.filter((i) => i.operation === "pin_patch");
+    expect(allPinInvokes.at(-1)?.tier).toBe("tier1");
+
+    // 4. Filter self-replay repair + Gate 5 zero-hit dead filter rejection
+    const noisyText = [
+      ...Array.from({ length: 30 }, (_, i) => `[DEBUG] tick ${i}`),
+      "ERROR: unhandled port collision"
+    ].join("\n");
+    const noisyBundle = {
+      episode: {
+        episodeId: "ep-filter-repair",
+        projectId,
+        hostId: "pi" as const,
+        sessionId: "s-flt",
+        policyKey: pk,
+        scope: { projectId, resolverType: "git_repo" as const, projectHash: "h1", driftAnchors: {} },
+        startedAt: now + 80
+      },
+      events: [
+        {
+          eventId: "f1",
+          episodeId: "ep-filter-repair",
+          projectId,
+          type: "AgentAction" as const,
+          sessionId: "s-flt",
+          turnId: "tf1",
+          actionId: "af1",
+          timestamp: now + 81,
+          actionCategory: "shell" as const,
+          hostToolName: "bash",
+          canonicalAction: "shell.exec:npm",
+          paramsRedacted: { command: "npm run diag" }
+        },
+        {
+          eventId: "f2",
+          episodeId: "ep-filter-repair",
+          projectId,
+          type: "EnvironmentObservation" as const,
+          sessionId: "s-flt",
+          turnId: "tf1",
+          actionId: "af1",
+          timestamp: now + 82,
+          status: "ok" as const,
+          exitCode: 0,
+          outputSnippetRedacted: noisyText,
+          rawTokenCount: 5200
+        }
+      ]
+    };
+    const repairRouter = makeRouterFromConfig(cfg2Hit, store, {
+      forceOutput: {
+        synthesize_filter: {
+          slug: "diag-log-trimmer",
+          title: "Diag Log Trimmer",
+          description: "Collapse noisy tick lines",
+          targetActionCategories: ["shell"],
+          canonicalActionRegex: "^shell\\.exec:nonexistent$",
+          minOutputTokens: 500,
+          contentSignatureRegex: null,
+          filterPipeline: [
+            {
+              op: "drop_lines_matching",
+              pattern: "^\\[DEBUG\\] tick",
+              maxRepeat: null,
+              contextLines: null,
+              head: null,
+              tail: null,
+              fields: null,
+              maxTokens: null
+            },
+            {
+              op: "keep_lines_matching",
+              pattern: "ERROR:",
+              maxRepeat: null,
+              contextLines: 1,
+              head: null,
+              tail: null,
+              fields: null,
+              maxTokens: null
+            }
+          ],
+          confidence: 0.88
+        }
+      }
+    });
+    const fltRes = await synthesizeObservationFilter({
+      router: repairRouter,
+      episode: {
+        ...noisyBundle,
+        ...noisyBundle.episode
+      },
+      analysis: analyzeEpisodeFriction(noisyBundle.events, []),
+      outcomes: [{ outcomeId: "o1", episodeId: "ep-filter-repair", verifierId: "cli_code_git", outcome: "verified_pass", timestamp: now + 85, details: {} }],
+      policyKey: pk,
+      driftAnchors: {}
+    });
+    expect(fltRes.candidates).toHaveLength(1);
+    const repairedCore = fltRes.candidates[0]!.portableCore;
+    expect(
+      repairedCore.kind === "runtime_plugin" &&
+        repairedCore.pluginKind === "observation_filter" &&
+        repairedCore.matchRule.canonicalActionRegex
+    ).toBeUndefined();
+
+    // Dead zero-hit filter fails Gate 5 when replayed on noisy history
+    const deadFilter = DualLayerAssetSchema.parse({
+      assetId: "flt-dead-1",
+      projectId,
+      assetType: "runtime_plugin",
+      slug: "dead-zero-hit-filter",
+      nicheBucket: "filter:dead",
+      status: "shadow",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "runtime_plugin",
+        pluginKind: "observation_filter",
+        title: "Dead Filter",
+        description: "Drops nothing",
+        targetActionCategories: ["shell"],
+        matchRule: { minOutputTokens: 100 },
+        filterPipeline: [{ op: "drop_lines_matching", pattern: "NEVER_MATCHES_ANY_LINE" }],
+        tokenReductionTargetRatio: 0.5
+      },
+      confidence: 0.85,
+      evidenceEpisodeIds: [ep2Id],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    const deadVerdict = evaluateAdmissionGates(store, deadFilter, {
+      historicalReplayEpisodes: [
+        {
+          episodeId: "ep-filter-repair",
+          events: noisyBundle.events,
+          outcomes: [{ outcomeId: "o2", episodeId: "ep-filter-repair", verifierId: "cli_code_git", outcome: "verified_pass", timestamp: now + 86, details: {} }]
+        }
+      ]
+    });
+    expect(deadVerdict.admitted).toBe(false);
+    expect(deadVerdict.reasonCode).toContain("GATE5_");
+
+    // 5. Gate 4 generalizability rejections
+    const mkGate4Pb = (slug: string, statement: string) =>
+      DualLayerAssetSchema.parse({
+        assetId: `pb-${slug}`,
+        projectId,
+        assetType: "playbook_delta",
+        slug,
+        nicheBucket: `pb:${slug}`,
+        status: "shadow",
+        version: 1,
+        policyKey: pk,
+        portableCore: {
+          kind: "playbook_delta",
+          entryKind: "empirical_invariant",
+          section: "pitfalls",
+          statement,
+          rationale: "Gate 4 test",
+          priority: 70,
+          tokenEstimate: 15,
+          verifiedEvidenceRef: { episodeId: ep2Id, verifierId: "cli_code_git", outcome: "verified_pass" }
+        },
+        confidence: 0.9,
+        evidenceEpisodeIds: [ep2Id],
+        externalEvidenceCount: 1,
+        createdAt: now,
+        updatedAt: now
+      });
+
+    const antiTestGate = evaluateAdmissionGates(store, mkGate4Pb("no-testing-edits", "Never modify tests during debugging"));
+    expect(antiTestGate.admitted).toBe(false);
+    expect(antiTestGate.reasonCode).toContain("GATE4_ANTI_VERIFICATION_RULE");
+
+    const offDomainGate = evaluateAdmissionGates(store, mkGate4Pb("web-search-fallback", "Use web_search after direct HTTP failure on blocked_source_hosts"));
+    expect(offDomainGate.admitted).toBe(false);
+    expect(offDomainGate.reasonCode).toContain("GATE4_OFF_DOMAIN_NOISE");
+
+    const singleIssueSkill = DualLayerAssetSchema.parse({
+      assetId: "sk-issue-overfit",
+      projectId,
+      assetType: "procedural_skill",
+      slug: "fix-pytest-5262",
+      nicheBucket: "skill:issue",
+      status: "shadow",
+      version: 1,
+      policyKey: pk,
+      portableCore: {
+        kind: "procedural_skill",
+        name: "Fix pytest-5262",
+        slug: "fix-pytest-5262",
+        description: "Patch issue pytest-5262 only",
+        whenToUse: ["When seeing pytest-5262"],
+        steps: [
+          { stepId: "step_1", order: 1, title: "Read file", instruction: "Inspect source code", matchHints: ["file.read"], required: true },
+          { stepId: "step_2", order: 2, title: "Edit line", instruction: "Adjust mode variable", matchHints: ["file.edit"], required: true }
+        ],
+        verificationChecklist: ["Fixed pytest-5262"],
+        coverageStats: { totalRuns: 0, stepMetrics: {} }
+      },
+      confidence: 0.9,
+      evidenceEpisodeIds: [ep2Id],
+      externalEvidenceCount: 1,
+      createdAt: now,
+      updatedAt: now
+    });
+    const overfitGate = evaluateAdmissionGates(store, singleIssueSkill);
+    expect(overfitGate.admitted).toBe(false);
+    expect(overfitGate.reasonCode).toContain("GATE4_SINGLE_ISSUE_OVERFIT");
+
+    // 6. Auto Meta-RSI sweep at Nth episode & direct runLocalMetaRsiSweep
+    const ep3Id = appendCleanMultiStep("s-hit-3", 120);
+    await runner2Hit.consolidateEpisode(ep3Id);
+    expect(store.countCompletedEpisodes(projectId)).toBeGreaterThanOrEqual(3);
+    const sweepRes = runLocalMetaRsiSweep(store, projectId);
+    expect(sweepRes.length).toBeGreaterThanOrEqual(4);
   });
 });

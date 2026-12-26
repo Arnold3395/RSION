@@ -578,4 +578,36 @@ describe("@rsion/adapter-codex — Hook Translator, Windows PS 5.1 Execution, In
       noisyClean.length
     );
   });
+
+  it("supports native win32 rsion-hook.exe transport in buildCodexHookCommand, installCodexHooks, and inspectCodexConfig", () => {
+    const dir = makeTempDir("codex-native");
+    const codexDir = path.join(dir, ".codex");
+    const rsionHome = path.join(dir, ".rsion");
+    const fakeBin = path.join(rsionHome, "bin", "rsion-hook.exe");
+    fs.mkdirSync(path.dirname(fakeBin), { recursive: true });
+    fs.writeFileSync(fakeBin, "MZ", "utf8");
+
+    const cmd = buildCodexHookCommand("PreToolUse", {
+      transport: "native",
+      rsionHome,
+      nativeHookBinPath: fakeBin,
+      platform: "win32"
+    });
+    expect(cmd).toContain("rsion-hook.exe");
+    expect(cmd).toContain("codex PreToolUse");
+
+    const installed = installCodexHooks({
+      codexDir,
+      rsionHome,
+      transport: "native",
+      nativeHookBinPath: fakeBin,
+      platform: "win32"
+    });
+    expect(installed.transport).toBe("native");
+
+    const inspected = inspectCodexConfig({ codexDir });
+    expect(inspected.hooksInstalled).toBe(true);
+    expect(inspected.transport).toBe("native");
+    expect(inspected.hooksEvents).toHaveLength(CODEX_HOOK_EVENTS.length);
+  });
 });

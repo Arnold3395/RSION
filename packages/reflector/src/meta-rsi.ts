@@ -285,3 +285,81 @@ export async function runMetaRsiCycle(params: {
     costUsd: invoke.result.usage.costUsd
   };
 }
+
+/**
+ * $0 Deterministic Slow Outer Loop Meta-RSI Sweep:
+ * Evaluates small bounded perturbations for `analyzer`, `retriever`, `distiller`, and `patcher`
+ * against historical episode traces via `evaluateMetaPolicyShadowReplay`, promoting ONLY when
+ * `improverGain >= minPromotionGain` (default 0.03).
+ */
+export function runLocalMetaRsiSweep(
+  store: RsionStore,
+  projectId: string,
+  opts: { minPromotionGain?: number } = {}
+): ShadowReplayEvalResult[] {
+  ensureDefaultMetaPolicies(store);
+  const episodes = store.listProjectEpisodes(projectId, 30);
+  if (episodes.length < 3) return [];
+
+  const minGain = opts.minPromotionGain ?? 0.03;
+  const results: ShadowReplayEvalResult[] = [];
+
+  const analyzerActive = store.getActiveMetaPolicy("analyzer")!.config;
+  const t1 = Number(analyzerActive["frictionThresholdTier1"] ?? 25);
+  const analyzerCands: Record<string, unknown>[] = [
+    { ...analyzerActive, frictionThresholdTier1: Math.min(40, t1 + 5) },
+    { ...analyzerActive, frictionThresholdTier1: Math.max(15, t1 - 5) }
+  ];
+  for (const cand of analyzerCands) {
+    const res = evaluateMetaPolicyShadowReplay({
+      store,
+      component: "analyzer",
+      candidateConfig: cand,
+      projectId,
+      minPromotionGain: minGain
+    });
+    results.push(res);
+    if (res.promoted) break;
+  }
+
+  const retrieverActive = store.getActiveMetaPolicy("retriever")!.config;
+  const retrieverCands: Record<string, unknown>[] = [
+    { ...retrieverActive, bm25Weight: 0.35, statusWeight: 0.35, confidenceWeight: 0.2, recencyWeight: 0.1 },
+    { ...retrieverActive, bm25Weight: 0.45, statusWeight: 0.25, confidenceWeight: 0.2, recencyWeight: 0.1 }
+  ];
+  for (const cand of retrieverCands) {
+    const res = evaluateMetaPolicyShadowReplay({
+      store,
+      component: "retriever",
+      candidateConfig: cand,
+      projectId,
+      minPromotionGain: minGain
+    });
+    results.push(res);
+    if (res.promoted) break;
+  }
+
+  const distillerActive = store.getActiveMetaPolicy("distiller")!.config;
+  results.push(
+    evaluateMetaPolicyShadowReplay({
+      store,
+      component: "distiller",
+      candidateConfig: { ...distillerActive, minGeneConfidence: 0.85 },
+      projectId,
+      minPromotionGain: minGain
+    })
+  );
+
+  const patcherActive = store.getActiveMetaPolicy("patcher")!.config;
+  results.push(
+    evaluateMetaPolicyShadowReplay({
+      store,
+      component: "patcher",
+      candidateConfig: { ...patcherActive, minSkipRatio: 0.45 },
+      projectId,
+      minPromotionGain: minGain
+    })
+  );
+
+  return results;
+}
