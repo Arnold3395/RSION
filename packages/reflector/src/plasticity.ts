@@ -159,7 +159,16 @@ export function recordOutcomeAndTransition(
       updated.failCount === 0 &&
       (updated.negativeTransferCount ?? 0) === 0 &&
       skillFollowOk;
-    if (
+    const directScriptedPromote =
+      hasValidScriptedTool &&
+      hitCount >= 3 &&
+      successRate >= 0.9 &&
+      updated.failCount === 0 &&
+      (updated.negativeTransferCount ?? 0) === 0 &&
+      skillFollowOk;
+    if (directScriptedPromote) {
+      next = "scripted_tool";
+    } else if (
       fastTrackScriptedSkill ||
       (hitCount >= 3 &&
         successRate >= 0.85 &&

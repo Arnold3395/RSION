@@ -10,7 +10,7 @@
 [![Node.js >=22.5](https://img.shields.io/badge/Node.js-%3E%3D22.5-339933.svg)](https://nodejs.org/)
 [![TypeScript 5.9](https://img.shields.io/badge/TypeScript-5.9-3178C6.svg)](https://www.typescriptlang.org/)
 [![SQLite Built-in](https://img.shields.io/badge/Storage-node%3Asqlite%20WAL%20%2B%20FTS5-003B57.svg)](https://nodejs.org/api/sqlite.html)
-[![Offline Suite](https://img.shields.io/badge/Acceptance%20Suite-155%20TS%20%2B%204%20Py%20Passed-brightgreen.svg)](#verification--benchmarks)
+[![Offline Suite](https://img.shields.io/badge/Acceptance%20Suite-197%20TS%20%2B%204%20Py%20Passed-brightgreen.svg)](#verification--benchmarks)
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -37,8 +37,8 @@ Grounded in the empirical findings mapped in [`lobehub/awesome-rsi`](https://git
 
 - **No unverified reflection**: Empirical invariants require external machine/domain verification (4 pluggable domain verifiers: CLI/Code/Git, MCP/API/SQL, Browser/GUI AnchorGUI, User Steering + Rubric) — never trusting an agent's self-reported *"Done!"*.
 - **No blind skill erosion**: Skills evolve via coverage-guided surgical patches (`PinPatch`) checked against predecessors (`Onus` / `RoVeRSI`) rather than destructive feedback-free rewrites.
-- **No steady-state regression**: Proven assets freeze in steady state and unfreeze selectively when drift anchors (manifests, lockfiles, schemas, models) change.
-- **Zero-rollout cloud economics**: Reflection runs asynchronously on pure Cloud LLM APIs (BYOK tiered routing — zero local models/Ollama required), triggered only by friction-bearing episodes with strict daily/monthly USD circuit breakers.
+- **No steady-state regression**: Proven assets freeze in steady state and unfreeze selectively when drift anchors (manifests, lockfiles, schemas, models) change, while OS/container runtime safeguards (`MSYS_NO_PATHCONV`, `/testbed`) stay exempt from manifest drift across commits.
+- **Zero-rollout cloud economics**: Unified Two-Stage reflection (`reflect_plan` + gated Tier-2 `distill_skill`/`pin_patch`) runs asynchronously on pure Cloud LLM APIs (BYOK — zero local models/Ollama required), skips clean covered warm runs at `$0.00` (while preserving continual learning on uncovered source edits), promotes zero-failure skills directly to `ScriptedTool`s at 3 hits, and enforces daily/monthly USD circuit breakers.
 
 ---
 
@@ -135,7 +135,7 @@ rsion attach claude --scope user --transport auto    # L3 native hooks (~/.claud
 rsion attach codex --transport auto                  # L3 hooks.json + [features] hooks=true + OTLP /v1/logs
 ```
 
-- **Pi (`@rsion/adapter-pi`)**: Subscribes directly to Pi's `ExtensionAPI` (`session_start`, `before_agent_start`, `input`, `tool_call`, `tool_result`, `session_compact`, `session_shutdown`), freezes `pi.registerTool()` registrations at `session_start`, clears `structuredContent` cleanly on output transforms, exposes `/rsion` TUI commands, and loads projected `.agents/skills/rsion-*` natively.
+- **Pi (`@rsion/adapter-pi`)**: Subscribes directly to Pi's `ExtensionAPI` (`session_start`, `before_agent_start`, `input`, `tool_call`, `tool_result`, `session_compact`, `session_shutdown`), freezes `pi.registerTool()` registrations at `session_start`, clears `structuredContent` cleanly on output transforms, delivers `PreActionGuard` `warn` advisories inline inside matching `tool_result` blocks (`pendingWarnAdvisories`) so warnings reach headless and interactive LLM contexts alike, exposes `/rsion` TUI commands, and loads projected `.agents/skills/rsion-*` natively.
 - **Claude Code (`@rsion/adapter-claude`)**: Idempotently merges all 8 lifecycle hooks using a zero-third-party-dep runner (`rsion-hook`) with `45ms` fail-open and strict Zero Auto-Approval (`permissionDecision: "allow"` is never emitted).
 - **Codex CLI (`@rsion/adapter-codex`)**: Configures `[features] hooks = true`, `hooks.json` (with Windows PowerShell 5.1 safe `curl.exe` quoting and forced exit-0 fail-open), and OTLP `/v1/logs` telemetry authenticated with an isolated ingest-only `~/.rsion/.otlp_token`. Run `/hooks` once inside Codex CLI to trust the installed hooks.
 - **Workspace Projection (L2)**: Active/Proven skills project atomically into `.agents/skills/rsion-<slug>/SKILL.md` (plus `.claude/skills/`), and managed `AGENTS.md` fences never touch user-authored text or `.gitignore` (managed exclusions go to worktree-safe `<commonGitDir>/info/exclude`).
@@ -269,7 +269,7 @@ RSION treats evolutionary safety as a non-negotiable invariant:
 RSION ships with a deterministic offline acceptance suite (`AT-00` through `AT-18`) plus an opt-in live cloud smoke test (`AT-LIVE`):
 
 ```bash
-pnpm build                                # Topological build across all 17 TS packages
+pnpm build                                # Topological build across all 18 TS packages
 pnpm typecheck                            # Full tsc -b --force check
 pnpm --filter @rsion/adapter-pi typecheck # Compile-time check against real Pi 1.11.0 types
 pnpm test                                 # Full offline unit + E2E (AT-00..AT-17) + benchmark (AT-18)
@@ -277,31 +277,49 @@ pnpm test:e2e                             # Cross-agent E2E acceptance suite onl
 pnpm test:bench                           # 36-session longitudinal ROI & latency benchmark
 RSION_LIVE_TEST=1 pnpm test:live          # Opt-in live Cloud API smoke test (requires real API key)
 
+# Multi-environment A/B & SWE-Bench-CL evaluation harnesses
+pnpm eval:ab:dry                          # Dry-run 9-suite multi-stack A/B harness
+pnpm eval:ab:live                         # Live 9-suite production A/B experiment
+pnpm eval:swebench-cl:dry                 # Dry-run SWE-Bench-CL continual learning harness
+pnpm eval:swebench-cl:live                # Live Docker-graded SWE-Bench-CL evaluation
+
 # Python stdlib SDK tests
 cd packages/sdk-py && python -m unittest discover -s tests -v
 ```
 
 ### Verified Baseline (Windows / Node.js `v24.22.3` / pnpm `11.21.0`)
 
-- **Test Suite**: **155 passed | 1 skipped** (only opt-in `AT-LIVE`) across 24 Vitest files + **4/4** Python 3.12 `unittest` cases passed across 4 consecutive clean runs (`0` stray `rsiond` processes, `0` leaked temp dirs).
+- **Test Suite**: **197 passed | 1 skipped** (only opt-in `AT-LIVE` in `tests/e2e-cross-agent/live-cloud.test.ts` when `RSION_LIVE_TEST !== "1"`) across **26 Vitest files** (`25 passed | 1 skipped`) + **4/4** Python `unittest` cases (`packages/sdk-py`).
 - **Daemon Server-Side Fast Path SLA** (real `rsiond` + concurrent `worker_threads` consolidation + `node:sqlite` WAL/FTS5): `P50 = 0.49–0.65ms`, `P95 = 2.25–3.50ms` *(target `<30ms`)*, `P99 = 4.14–18.59ms` *(target `<50ms`)*, `0` dropped writes, `0` surfaced errors.
 - **Empirical Windows Hook Subprocess Overhead** *(measured separately from daemon server SLA, 100% exit code `0`)*: Direct keep-alive HTTP `P95 3–4ms`, `curl.exe` `P95 51–62ms`, `node hook-fast.js` `P95 122–138ms`, PowerShell 5.1 Codex wrapper `P95 296–323ms`.
 - **`AT-18` Longitudinal ROI Benchmark *(Mock-Provider Simulation)***: Across 36 sessions over 2 projects and all 5 hosts (`claude-code`, `codex-cli`, `pi`, `llm-proxy`, `mcp-gateway`) running real `rsiond + worker_threads + SQLite` with deterministic `MockCloudProvider`: Repeat Pitfall `-100%`, Procedural Steps `-64.71%`, Cold-Start Corrections `-100%`, Frozen Skill First-Pass `100%`, Cross-Agent Transfer `100%`, Negative Mislead `0%`, Max Per-Asset Break-Even `1.8` reuses, Net Token ROI `14.36x`. *(Real cloud model extraction quality is validated independently via `RSION_LIVE_TEST=1 pnpm test:live`.)*
+
+### Live Production A/B & Official `SWE-Bench-CL` Results
+
+- **Track 1 — Multi-Stack Production A/B (`@rsion/eval-ab`, 9 suites × 2 trials, `n=70` paired / `n=50` warm + 6 L2 ablation = 146 live runs)**:
+  - **Pass & Convention Compliance**: Pass Rate `100% -> 100%`; Implicit Convention Compliance **Full `85.71% -> 100%` (`+14.29pp`)**, **Warm `80% -> 100%` (`+20pp`)**; Cross-Agent Transfer (`Pi -> Claude Code`, `n=6`): **`33.33% -> 100%`**.
+  - **Efficiency & Safety**: Warm Tool Calls **`-12.04%`** (`7.64 -> 6.72`; Full `-11.61%`), Warm Uncached Input Tokens **`-4.48%`** (`18,848 -> 18,004`), Negative Transfer **`0/50` (`0%`)**, Host Contamination `0` diffs / `0` secret leaks.
+  - **Multi-Layer Telemetry & Cost Structure**: `l0Injections=70`, `l1Injections=48`, `l2GuardBlocks=2`, `l2Rescues=4`, `l2ObservationFilters=5` (`20,944` tokens trimmed), `scriptedToolPromotions=3`, `scriptedToolCalls=1`, and `$0` warm-skip on **`30/70`** runs (`reflect_plan` `40` calls / `$0.0583`).
+  - **Tradeoff / Caveat**: Total cloud reflection spend across 70 runs was `$0.3597` (primarily Tier-2 `distill_skill` `n=25 / $0.2712` + `pin_patch` `n=6 / $0.0302`), introducing short-horizon net effective cost overhead (`+47.65%` full / `+30.54%` warm) before longer-session amortization; warm trap hits tied (`0.14 -> 0.14`).
+- **Track 2 — Official Docker-Graded `SWE-Bench-CL` (`pytest-dev/pytest` + `django/django`, 39 official GitHub issues / 99 live Docker runs, `n=15` Held-Out)**:
+  - **`pytest-dev/pytest` (19 issues / 48 runs, `n=7` Held-Out)**: After long-query FTS5 noise stripping & symbol extraction plus L0 priority packing, Held-Out L1 recall rose from `0` to `14` at M12 (`6/7` issues; `20` at M6); Held-Out (`M0 -> M12`) Tool Calls **`-23.62%`** (`18.14 -> 13.86`), Effective Cost **`-18.25%`** (`$0.0364 -> $0.0298`), Wall Time **`-67.15%`** (`150.6s -> 49.5s`), Stream Pass Rate **`12/12` (`100%`)**, M6 Held-Out `7/7` (`100%`), Retention `3/3` (`forgettingRate = 0%`). *Caveat*: 1 independent held-out issue (`pytest-dev__pytest-10356`) failed at M12 (`6/7`, overall `94.7%` vs Control `100%`, stream cloud spend `$0.1380`).
+  - **`django/django` (20 issues / 51 runs, `n=8` Held-Out)**: Pass@1 `90% -> 90%`, Held-Out Cost `$0.0354 -> $0.0337`, Retention `3/3` (`forgettingRate = 0%`), cloud spend `$0.0218`.
+  - **Pooled Across Both Repos (`n=15` Held-Out)**: Tool Calls **`-6.06%`**, Effective Cost **`-11.22%`**, Wall Time **`-43.78%`** (`117.79s -> 66.22s`), Tool Use Efficiency `82.54% -> 83.68%`, Forgetting Rate **`0.0%` (`6/6`)**, Resolved Rate `93.33% -> 86.67%` (a 1-issue gap at small `n=15`; per-metric statistical p-values remain modest).
 
 ---
 
 ## Monorepo Layout
 
-All 18 packages follow a strict 6-layer acyclic dependency graph:
+All 19 packages (18 TypeScript packages + 1 zero-dependency Python SDK) follow a strict 6-layer acyclic dependency graph:
 
 | Layer | Packages | Responsibility |
 | :--- | :--- | :--- |
 | **L0** | `@rsion/uhal` | Canonical events, intervention directives, Dual-Layer Asset IR, Zod v4 & strict LLM wire schemas |
-| **L1** | `@rsion/security`, `@rsion/scope`, `@rsion/cloud-router` | Redaction/PolicyKey/Constitution, 6-domain ScopeResolvers & git worktree drift, Cloud Tier 1/2 router & USD breaker |
-| **L2** | `@rsion/storage`, `@rsion/verifiers`, `@rsion/sdk-ts`, `packages/sdk-py` | `node:sqlite` WAL + EN/CJK FTS5 + mirror, 4 external domain verifiers, TS/Python SDKs & stub daemon |
-| **L3** | `@rsion/core`, `@rsion/projector`, `@rsion/reflector`, `@rsion/adapter-pi`, `@rsion/adapter-claude`, `@rsion/adapter-codex`, `@rsion/proxy-llm`, `@rsion/proxy-mcp` | Fast Path engine, `.agents/skills` projector, sleep consolidation + Meta-RSI, all 5 flagship host & proxy adapters |
+| **L1** | `@rsion/security`, `@rsion/scope`, `@rsion/cloud-router` | Redaction/PolicyKey/Constitution, 6-domain ScopeResolvers & git worktree/runtime drift, Cloud Tier 1/2 router & USD breaker |
+| **L2** | `@rsion/storage`, `@rsion/verifiers`, `@rsion/sdk-ts`, `packages/sdk-py` | `node:sqlite` WAL + long-query EN/CJK FTS5 symbol/noise handling + mirror, 4 external domain verifiers, TS/Python SDKs & stub daemon |
+| **L3** | `@rsion/core`, `@rsion/projector`, `@rsion/reflector`, `@rsion/adapter-pi`, `@rsion/adapter-claude`, `@rsion/adapter-codex`, `@rsion/proxy-llm`, `@rsion/proxy-mcp` | Fast Path engine & L0 priority packing, `.agents/skills` projector, Two-Stage sleep consolidation + Meta-RSI, all 5 flagship host & proxy adapters |
 | **L4** | `@rsion/daemon` | `rsiond` loopback HTTP/IPC daemon, `node:worker_threads` consolidation worker, OTLP `/v1/logs` receiver |
-| **L5** | `@rsion/cli` | `rsion` CLI and zero-dependency `rsion-hook` fast runner |
+| **L5** | `@rsion/cli`, `@rsion/eval-ab` | `rsion` CLI + zero-dep `rsion-hook`, and production multi-environment A/B & Docker-graded `SWE-Bench-CL` evaluation harness |
 
 ---
 
@@ -310,6 +328,10 @@ All 18 packages follow a strict 6-layer acyclic dependency graph:
 - [PRD.md](./PRD.md) — Locked v1.0 product requirements, RSI evidence hierarchy, and quantitative gates
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — System architecture, UHAL protocol, and prefix-cache-preserving injection design
 - [TECH_SPEC.md](./TECH_SPEC.md) — Implementation-ready engineering specification and acceptance matrix (`AT-00..AT-18`)
+- [Production A/B Master Report (HTML)](./docs/rsion-production-ab-master-report.html) — Combined multi-repo `SWE-Bench-CL` + multi-stack A/B dashboard
+- [Multi-Stack Production A/B Report (HTML)](./docs/rsion-evaluation-report.html) — 9-suite, 70-pair live A/B & L2 ablation report
+- [`pytest-dev/pytest` `SWE-Bench-CL` Report (HTML)](./docs/rsion-swebench-cl-pytest-v3-report.html) — 19-issue / 48-run Docker-graded continual learning report
+- [`django/django` `SWE-Bench-CL` Report (HTML)](./docs/rsion-swebench-cl-django-report.html) — 20-issue / 51-run Docker-graded continual learning report
 - [README.zh-CN.md](./README.zh-CN.md) — 中文完整文档
 
 ## Acknowledgements & License

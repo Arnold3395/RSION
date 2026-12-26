@@ -83,6 +83,21 @@ const PLAYBOOK_OVERLAP_STOPWORDS = new Set([
   "via"
 ]);
 
+const GENERIC_BASENAME_ANCHORS = new Set([
+  "tests.py",
+  "runtests.py",
+  "conftest.py",
+  "__init__.py",
+  "setup.py",
+  "index.ts",
+  "index.tsx",
+  "index.js",
+  "index.mjs",
+  "mod.rs",
+  "lib.rs",
+  "main.go"
+]);
+
 function hasPlaybookEpisodeOverlap(
   asset: DualLayerAsset,
   events: readonly CanonicalEvent[]
@@ -90,15 +105,21 @@ function hasPlaybookEpisodeOverlap(
   if (asset.portableCore.kind !== "playbook_delta") return true;
   const statement = `${asset.slug} ${asset.portableCore.statement}`.toLowerCase();
 
-  // Prefer concrete file/path anchors (e.g. `capture.py`, `src/_pytest/skipping.py`) when present
-  const pathMatches = statement.match(/[a-z0-9_.-]+\.(?:py|tsx?|jsx?|mjs|cjs|rs|go)\b/g) ?? [];
+  // Prefer concrete file/path anchors (e.g. `models/query.py`, `_pytest/skipping.py`) when present
+  // and avoid stripping to overly generic single-word stems like `query` / `models` / `base` / `config`
+  // or generic bare filenames like `tests.py` / `index.ts`.
+  const pathMatches =
+    statement.match(/(?:[a-z0-9_.-]+\/)*[a-z0-9_.-]+\.(?:py|tsx?|jsx?|mjs|cjs|rs|go)\b/g) ?? [];
   const tokens = new Set<string>();
   for (const pm of pathMatches) {
-    const base = pm.split("/").pop() ?? pm;
-    tokens.add(base);
-    const stem = base.replace(/\.[a-z0-9]+$/, "");
-    if (stem.length >= 4 && !PLAYBOOK_OVERLAP_STOPWORDS.has(stem)) {
-      tokens.add(stem);
+    const clean = pm.replace(/^\/+|\/+$/g, "");
+    const parts = clean.split("/").filter(Boolean);
+    const base = parts[parts.length - 1] ?? clean;
+    if (base.length >= 4 && !GENERIC_BASENAME_ANCHORS.has(base)) {
+      tokens.add(base);
+    }
+    if (parts.length >= 2) {
+      tokens.add(`${parts[parts.length - 2]}/${base}`);
     }
   }
   if (tokens.size === 0) {
@@ -120,11 +141,51 @@ function hasPlaybookEpisodeOverlap(
   }
   const epCorpus = epChunks.join("\n");
   for (const tok of tokens) {
-    if (epCorpus.includes(tok)) {
+    const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`(?:^|[\\s"'\\/:\\\\])${escaped}(?:$|[\\s"',:;\\)\\]])`).test(epCorpus)) {
       return true;
     }
   }
   return false;
+}
+
+function extractEditedSourceFileAnchors(events: readonly CanonicalEvent[]): string[] {
+  const seen = new Set<string>();
+  const pathRe = /(?:[a-z0-9_.-]+\/)*[a-z0-9_.-]+\.(?:py|tsx?|jsx?|mjs|cjs|rs|go)\b/gi;
+  for (const ev of events) {
+    if (ev.type !== "AgentAction" || ev.actionCategory !== "file_write") continue;
+    const params = ev.paramsRedacted as Record<string, unknown>;
+    const rawCandidates: string[] = [];
+    for (const key of ["path", "file_path", "filePath", "target_file", "target"]) {
+      const val = params[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        rawCandidates.push(val);
+      }
+    }
+    const serialized = JSON.stringify(params);
+    for (const m of serialized.match(pathRe) ?? []) {
+      rawCandidates.push(m);
+    }
+    for (const raw of rawCandidates) {
+      const normalized = raw.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      const lower = normalized.toLowerCase();
+      if (
+        lower.includes("/tests/") ||
+        lower.includes("/testing/") ||
+        lower.startsWith("tests/") ||
+        lower.startsWith("testing/")
+      ) {
+        continue;
+      }
+      const parts = lower.split("/").filter(Boolean);
+      const base = parts[parts.length - 1] ?? lower;
+      if (base.length < 4 || /^test_/.test(base) || /\.(?:test|spec)\.[a-z]+$/.test(base)) {
+        continue;
+      }
+      seen.add(base);
+    }
+  }
+  return [...seen];
 }
 
 export interface ConsolidationResult {
@@ -604,17 +665,23 @@ export class ConsolidationRunner {
 
     // 1b. RoVeRSI online rolling outcome feedback + Real Observable ROI & Negative-Transfer tracking
     let roversiMutated = driftMutated;
+    let hasOverlappingTouchedAsset = false;
+    let hasActiveL1OrL2Intervention = false;
+    const touchedAssets = new Set<string>(telemetryLayersByAsset.keys());
+    const allEpisodeInterventions = this.store.listEpisodeInterventions(episodeId);
+    const appliedObsFilterCount = allEpisodeInterventions.filter(
+      (r) => r.directiveKind === "ObservationTransform" && r.tokensSaved >= 100
+    ).length;
+
     if (
       verifyRes.finalOutcome.outcome === "verified_pass" ||
       verifyRes.finalOutcome.outcome === "verified_fail" ||
       verifyRes.finalOutcome.outcome === "reverted"
     ) {
       const succeeded = verifyRes.finalOutcome.outcome === "verified_pass";
-      const episodeInterventions = this.store.listEpisodeInterventions(episodeId);
-      const interventionsByAsset = new Map<string, typeof episodeInterventions>();
-      const touchedAssets = new Set<string>(telemetryLayersByAsset.keys());
+      const interventionsByAsset = new Map<string, typeof allEpisodeInterventions>();
 
-      for (const rec of episodeInterventions) {
+      for (const rec of allEpisodeInterventions) {
         touchedAssets.add(rec.assetId);
         const list = interventionsByAsset.get(rec.assetId) ?? [];
         list.push(rec);
@@ -679,18 +746,29 @@ export class ConsolidationRunner {
             ? recs.every((r) => r.layer === "L0")
             : Boolean(layers && layers.has("L0") && !layers.has("L1") && !layers.has("L2"));
 
-        // Do not blame unrelated passively-injected L0 playbooks when another subsystem fails
-        if (
-          !succeeded &&
+        const isUnrelatedL0Playbook =
           isL0Only &&
           touchedAsset?.portableCore.kind === "playbook_delta" &&
-          !hasPlaybookEpisodeOverlap(touchedAsset, events)
-        ) {
+          !hasPlaybookEpisodeOverlap(touchedAsset, events);
+
+        if (!isUnrelatedL0Playbook) {
+          hasOverlappingTouchedAsset = true;
+        }
+        if (hasObsTransform || hasL2RescueOrGuard || !isL0Only) {
+          hasActiveL1OrL2Intervention = true;
+        }
+
+        // Do not blame unrelated passively-injected L0 playbooks when another subsystem fails
+        if (!succeeded && isUnrelatedL0Playbook) {
           continue;
         }
 
         const isNegativeTransfer =
-          !succeeded || (!isPureValidObsFilter && !isProtectedUserPref && isBaselineRegression);
+          !succeeded ||
+          (!isPureValidObsFilter &&
+            !isProtectedUserPref &&
+            !isUnrelatedL0Playbook &&
+            isBaselineRegression);
 
         const l2Saved = !isNegativeTransfer && hasL2RescueOrGuard && succeeded ? 350 : 0;
         const l01Residual =
@@ -717,14 +795,65 @@ export class ConsolidationRunner {
       }
     }
 
-    // 2. Tier 0 ($0) deterministic friction gate
+    // 2. Tier 0 ($0) deterministic friction gate + Warm Steady-State Cooldown
     const analysis = analyzeEpisodeFriction(events, allOutcomes);
     const tierDecision = selectReflectionTier(analysis, {
       tier1: this.config.reflection.frictionThresholdTier1,
       tier2: this.config.reflection.frictionThresholdTier2
     });
+    const hasUncoveredNoisyOutput =
+      analysis.hasOversizedNoisyOutput && analysis.noisyObservations.length > appliedObsFilterCount;
+    const mockProvider = this.router.getMockProvider();
+    const useLegacyDistillers =
+      mockProvider.hasForcedOutput("distill_gene") ||
+      mockProvider.hasForcedOutput("curate_playbook") ||
+      mockProvider.hasForcedOutput("synthesize_filter");
 
-    if (tierDecision === "skip") {
+    let warmSteadyStateCoveredSkip = false;
+    if (
+      tierDecision !== "skip" &&
+      !useLegacyDistillers &&
+      verifyRes.finalOutcome.outcome === "verified_pass" &&
+      !analysis.hasErrorRecovery &&
+      !analysis.hasUserCorrection &&
+      !analysis.hasSkillCoverageFailure &&
+      !hasUncoveredNoisyOutput &&
+      hasOverlappingTouchedAsset
+    ) {
+      const projectAssets = this.store.listAssets({
+        projectId: episode.projectId,
+        includeMuted: false,
+        limit: 200
+      });
+      const hasUsableAsset = projectAssets.some(
+        (a) => a.status === "active" || a.status === "proven" || a.status === "scripted_tool"
+      );
+      const hasSuspectAsset = projectAssets.some((a) => a.status === "suspect");
+      const editedSourceFiles = extractEditedSourceFileAnchors(events);
+      const hasUncoveredEditedSourceFile =
+        editedSourceFiles.length > 0 &&
+        !hasActiveL1OrL2Intervention &&
+        editedSourceFiles.some(
+          (anchor) =>
+            !projectAssets.some((a) => {
+              if (a.status !== "active" && a.status !== "proven" && a.status !== "scripted_tool") {
+                return false;
+              }
+              const blob =
+                a.portableCore.kind === "playbook_delta"
+                  ? `${a.slug} ${a.portableCore.statement}`.toLowerCase()
+                  : a.portableCore.kind === "procedural_skill"
+                    ? `${a.slug} ${a.portableCore.name} ${a.portableCore.description} ${a.portableCore.steps.map((s) => s.instruction).join(" ")}`.toLowerCase()
+                    : "";
+              return blob.includes(anchor);
+            })
+        );
+      if (hasUsableAsset && !hasSuspectAsset && !hasUncoveredEditedSourceFile) {
+        warmSteadyStateCoveredSkip = true;
+      }
+    }
+
+    if (tierDecision === "skip" || warmSteadyStateCoveredSkip) {
       updateBaselineIfSubstantive();
       if (roversiMutated && this.syncMirror) {
         this.store.syncMirrorForProject(episode.projectId);
@@ -811,14 +940,26 @@ export class ConsolidationRunner {
       !analysis.hasUserCorrection &&
       !analysis.hasSkillCoverageFailure;
 
+    const distinctActionCategories = new Set(
+      events
+        .filter((e): e is Extract<CanonicalEvent, { type: "AgentAction" }> => e.type === "AgentAction")
+        .map((e) => e.actionCategory)
+    );
+    const hasHighFrictionSkillSignal =
+      analysis.score >= this.config.reflection.frictionThresholdTier2 ||
+      analysis.hasErrorRecovery ||
+      analysis.hasUserCorrection ||
+      analysis.hasSkillCoverageFailure;
+    const hasMultiCategoryWorkflow = distinctActionCategories.size >= 2;
+    const hasActiveProjectSkill = existingSkills.some(
+      (s) => s.status === "active" || s.status === "proven" || s.status === "scripted_tool"
+    );
     const shouldRunSkillDistill =
-      tierDecision === "tier2" && analysis.isMultiStepVerified && !shouldSkipRedundantSkill;
-
-    const mockProvider = this.router.getMockProvider();
-    const useLegacyDistillers =
-      mockProvider.hasForcedOutput("distill_gene") ||
-      mockProvider.hasForcedOutput("curate_playbook") ||
-      mockProvider.hasForcedOutput("synthesize_filter");
+      tierDecision === "tier2" &&
+      analysis.isMultiStepVerified &&
+      !shouldSkipRedundantSkill &&
+      (hasHighFrictionSkillSignal ||
+        (hasMultiCategoryWorkflow && (!hasActiveProjectSkill || touchedAssets.size === 0)));
 
     const runPinPatchForFailingSkills = async (targetSlugs?: readonly string[]): Promise<void> => {
       const targetIds = new Set<string>(analysis.failingSkillAssetIds);
@@ -898,7 +1039,7 @@ export class ConsolidationRunner {
         if (pbRes.budgetExceeded) hitBudgetCap = true;
         else candidates.push(...pbRes.candidates);
       }
-      if (!hitBudgetCap && analysis.hasOversizedNoisyOutput) {
+      if (!hitBudgetCap && hasUncoveredNoisyOutput) {
         const filterRes = await synthesizeObservationFilter({
           router: this.router,
           episode: bundle,
@@ -953,7 +1094,8 @@ export class ConsolidationRunner {
             a.portableCore.kind === "procedural_skill" ? a.portableCore.description : ""
         })),
         shouldRunSkillDistill,
-        failingSkillSlug
+        failingSkillSlug,
+        hasUncoveredNoisyOutput
       });
 
       totalCostUsd += planRes.costUsd;
@@ -964,7 +1106,7 @@ export class ConsolidationRunner {
         overlayUpdates.push(...planRes.hostOverlayUpdates);
       }
 
-      // Stage 2: Invoke Tier 2 (`distill_skill` or `pin_patch`); explicit `create`/`update_existing` skips when clean followed skill already succeeded
+      // Stage 2: Invoke Tier 2 (`distill_skill` or `pin_patch`); explicit `create`/`update_existing` skips only when clean followed skill already succeeded
       if (!hitBudgetCap) {
         const shouldRunStage2Skill =
           !shouldSkipRedundantSkill &&

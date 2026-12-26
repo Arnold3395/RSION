@@ -423,15 +423,56 @@ export function hasAnchorDrift(
   return compareDriftAnchors(baseline, current, options).hasDrift;
 }
 
+const RUNTIME_SHELL_ENV_RULE_RE =
+  /(?:\b(?:MSYS_NO_PATHCONV|MSYS2?|Git\s+Bash|docker\s+exec|working\s+directory|checkout\s+path|path\s+conversion|CRLF|WSL2?|PowerShell)\b|(?:^|[\s`"'(])\/testbed\b)/i;
+const MANIFEST_BUILD_SCRIPT_RE =
+  /\b(?:package\.json|seal-v\d|npm\s+run|pnpm\s+run|cargo\s+test|go\s+test|schema\.prisma|openapi\.ya?ml)\b/i;
+const EXPLICIT_CONTAINER_ENV_ANCHOR_RE =
+  /(?:\bMSYS_NO_PATHCONV\b|(?:^|[\s`"'(])\/testbed\b)/i;
+
+/**
+ * Identifies OS/shell/container runtime environment invariants (e.g., `MSYS_NO_PATHCONV`, `/testbed` root)
+ * that remain valid across ordinary project manifest/lockfile changes.
+ */
+export function isRuntimeShellEnvironmentRule(
+  asset: Pick<DualLayerAsset, "portableCore">
+): boolean {
+  const core = asset.portableCore;
+  let text = "";
+  if (core.kind === "playbook_delta") {
+    text = `${core.statement} ${core.rationale}`;
+  } else if (core.kind === "strategy_gene") {
+    text = [
+      core.title,
+      core.summary,
+      ...core.actionPolicy ? [core.actionPolicy.rule, core.actionPolicy.verifiedFix] : [],
+      ...(core.commandOrActionPatterns ?? [])
+    ].join(" ");
+  } else {
+    return false;
+  }
+
+  if (!RUNTIME_SHELL_ENV_RULE_RE.test(text)) {
+    return false;
+  }
+  if (MANIFEST_BUILD_SCRIPT_RE.test(text) && !EXPLICIT_CONTAINER_ENV_ANCHOR_RE.test(text)) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Determines whether an asset depends directly on manifest/build/script anchors
  * (`commands` playbooks, scripted skills, or `block_recommended` genes)
- * vs portable architectural/domain insights and advisory genes that should survive
- * ordinary multi-commit repo history and rely on RoVeRSI outcome feedback.
+ * vs portable architectural/domain insights, advisory genes, or shell/container runtime rules
+ * that should survive ordinary multi-commit repo history and rely on RoVeRSI outcome feedback.
  */
 export function isManifestDriftSensitiveAsset(
   asset: Pick<DualLayerAsset, "status" | "portableCore">
 ): boolean {
+  if (isRuntimeShellEnvironmentRule(asset)) {
+    return false;
+  }
   const core = asset.portableCore;
   if (core.kind === "playbook_delta") {
     if (core.entryKind === "user_preference") return false;

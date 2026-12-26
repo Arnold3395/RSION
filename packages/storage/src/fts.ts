@@ -12,6 +12,44 @@ import { plainRows } from "./db.js";
 const LATIN_TOKEN_RE = /[A-Za-z0-9_-]{2,}/g;
 const PATH_OR_FILE_RE = /[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+|[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8}/g;
 const SUBSYSTEM_KEYWORD_RE = /\b(handlers?|exporters?|diagnos(?:e|is|tics?))\b/gi;
+const CAMEL_CASE_SYMBOL_RE = /\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b/g;
+const SNAKE_CASE_SYMBOL_RE = /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g;
+const HEX_CONTAINER_ID_RE = /^[0-9a-f]{12,}$/i;
+const PATH_NOISE_TOKENS: ReadonlySet<string> = new Set([
+  "opt",
+  "usr",
+  "var",
+  "tmp",
+  "bin",
+  "lib",
+  "envs",
+  "miniconda3",
+  "conda",
+  "testbed",
+  "docker",
+  "exec",
+  "container",
+  "repository",
+  "workspace",
+  "instructions",
+  "description",
+  "github",
+  "issue",
+  "example",
+  "always",
+  "directly",
+  "existing",
+  "relevant",
+  "modify",
+  "briefly",
+  "report",
+  "bash",
+  "shell",
+  "local",
+  "host",
+  "python",
+  "pytest"
+]);
 const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
 const ZH_STOPWORD_RE =
   /(?:请帮我|帮我|请问|请|查看|检查|运行|执行|一下|如何|怎么|怎样|什么|为什么|能否|可以|麻烦|这个|那个|这里|那里)/g;
@@ -204,33 +242,52 @@ export const STOPWORDS: ReadonlySet<string> = new Set([
 export interface ParsedSearchTokens {
   readonly latinTokens: string[];
   readonly pathEntityTokens: string[];
+  readonly symbolTokens: string[];
   readonly cjkTrigramTerms: string[];
   readonly cjkShortTerms: string[];
+}
+
+function isNoiseSearchToken(cleaned: string): boolean {
+  return (
+    cleaned.length < 2 ||
+    STOPWORDS.has(cleaned) ||
+    PATH_NOISE_TOKENS.has(cleaned) ||
+    HEX_CONTAINER_ID_RE.test(cleaned)
+  );
 }
 
 function addNormalizedLatinToken(set: Set<string>, raw: string, maxTokens: number): void {
   if (set.size >= maxTokens) return;
   const cleaned = raw.toLowerCase().replace(/^[-_]+|[-_]+$/g, "");
-  if (cleaned.length < 2 || STOPWORDS.has(cleaned)) return;
+  if (isNoiseSearchToken(cleaned)) return;
   set.add(cleaned);
 }
 
 export function tokenizeSearchQuery(raw: string): ParsedSearchTokens {
   const latinSet = new Set<string>();
   const pathEntitySet = new Set<string>();
-  const maxLatin = 14;
-  const maxPathEntities = 12;
+  const symbolSet = new Set<string>();
+  const maxLatin = 28;
+  const maxPathEntities = 16;
 
-  // 1. Prioritize high-signal path/file/entity tokens (e.g. src/exporters/csv.mjs, ops.json, reports.json, rebuild-manifest)
+  // 1. Prioritize high-signal path/file/entity tokens (skip container/harness boilerplate & hex IDs)
   const pathMatches = raw.match(PATH_OR_FILE_RE) ?? [];
   for (const entity of pathMatches) {
-    const segments = entity.split(/[/.]+/);
-    for (const seg of segments) {
+    const rawSegs = entity.split(/[/.]+/).map((s) => s.toLowerCase().replace(/^[-_]+|[-_]+$/g, ""));
+    if (
+      entity.startsWith("/opt/miniconda3") ||
+      entity.startsWith("/testbed/bin") ||
+      rawSegs.some((s) => s === "miniconda3")
+    ) {
+      continue;
+    }
+    for (const seg of rawSegs) {
+      if (isNoiseSearchToken(seg)) continue;
       addNormalizedLatinToken(pathEntitySet, seg, maxPathEntities);
       addNormalizedLatinToken(latinSet, seg, maxLatin);
       if (seg.includes("-") || seg.includes("_")) {
         for (const part of seg.split(/[-_]+/)) {
-          if (part.length >= 3) {
+          if (part.length >= 3 && !isNoiseSearchToken(part)) {
             addNormalizedLatinToken(latinSet, part, maxLatin);
           }
         }
@@ -246,14 +303,35 @@ export function tokenizeSearchQuery(raw: string): ParsedSearchTokens {
     addNormalizedLatinToken(latinSet, kw, maxLatin);
   }
 
-  // 2. General Latin/code tokens (filtered by STOPWORDS)
+  // 1c. Distinctive code identifiers (CamelCase & snake_case) prioritized ahead of prose filler
+  for (const m of raw.match(CAMEL_CASE_SYMBOL_RE) ?? []) {
+    const clean = m.toLowerCase();
+    if (!isNoiseSearchToken(clean)) {
+      addNormalizedLatinToken(symbolSet, clean, maxPathEntities);
+      addNormalizedLatinToken(latinSet, clean, maxLatin);
+    }
+  }
+  for (const m of raw.match(SNAKE_CASE_SYMBOL_RE) ?? []) {
+    const clean = m.toLowerCase();
+    if (!isNoiseSearchToken(clean)) {
+      addNormalizedLatinToken(symbolSet, clean, maxPathEntities);
+      addNormalizedLatinToken(latinSet, clean, maxLatin);
+      for (const part of clean.split("_")) {
+        if (part.length >= 4 && !isNoiseSearchToken(part)) {
+          addNormalizedLatinToken(latinSet, part, maxLatin);
+        }
+      }
+    }
+  }
+
+  // 2. General Latin/code tokens (filtered by STOPWORDS + container/boilerplate noise)
   const latinMatches = raw.match(LATIN_TOKEN_RE) ?? [];
   for (const m of latinMatches) {
     addNormalizedLatinToken(latinSet, m, maxLatin);
     const cleaned = m.toLowerCase().replace(/^[-_]+|[-_]+$/g, "");
-    if (cleaned.includes("-") && latinSet.size < maxLatin) {
-      for (const part of cleaned.split("-")) {
-        if (part.length >= 3) {
+    if ((cleaned.includes("-") || cleaned.includes("_")) && latinSet.size < maxLatin) {
+      for (const part of cleaned.split(/[-_]+/)) {
+        if (part.length >= 3 && !isNoiseSearchToken(part)) {
           addNormalizedLatinToken(latinSet, part, maxLatin);
         }
       }
@@ -281,6 +359,7 @@ export function tokenizeSearchQuery(raw: string): ParsedSearchTokens {
   return {
     latinTokens: [...latinSet],
     pathEntityTokens: [...pathEntitySet],
+    symbolTokens: [...symbolSet],
     cjkTrigramTerms: [...triSet],
     cjkShortTerms: [...shortSet]
   };
@@ -431,7 +510,9 @@ function computeMatchedTokenRatio(
     for (const t of tokens.latinTokens) {
       if (matchesSearchToken(t, lower, words)) matched++;
     }
-    return Number((matched / tokens.latinTokens.length).toFixed(4));
+    // Cap effective denominator so long SWE-bench/issue prompts don't dilute strong token hits below 0.25
+    const effectiveDenom = Math.min(tokens.latinTokens.length, 10);
+    return Number(Math.min(1, matched / effectiveDenom).toFixed(4));
   }
   if (mode === "cjk_tri") {
     if (tokens.cjkTrigramTerms.length === 0) return 0;
@@ -505,7 +586,10 @@ export function searchAssetsHybrid(
         const matchedPathEntity = tokens.pathEntityTokens.some((pt) =>
           matchesSearchToken(pt, lower, words)
         );
-        if (!matchedPathEntity) {
+        const matchedSymbolEntity = tokens.symbolTokens.some((st) =>
+          matchesSearchToken(st, lower, words)
+        );
+        if (!matchedPathEntity && !matchedSymbolEntity) {
           normScore = Number((normScore * 0.35).toFixed(4));
         }
       }
